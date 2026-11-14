@@ -1,0 +1,120 @@
+From 6cd4eb9441c78905521c94a5cc26e9e3b28fb4bc Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 5/15] Run entity systems on entity threads
+
+---
+ .../pylonmc/rebar/entity/EntityListener.kt      |  3 ++-
+ .../pylonmc/rebar/entity/EntityStorage.kt       |  5 +++--
+ .../entity/interfaces/TickingRebarEntity.kt     | 17 +++++++++--------
+ 3 files changed, 14 insertions(+), 11 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityListener.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityListener.kt
+index 4ed677bc8..3f2059ad5 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityListener.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityListener.kt
+@@ -7,9 +7,10 @@ import io.github.pylonmc.rebar.event.api.MultiListener
+ import org.bukkit.event.Event
+ import org.bukkit.event.EventHandler
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ internal object EntityListener : MultiListener {
+-    private val entityErrMap: MutableMap<UUID, Int> = mutableMapOf()
++    private val entityErrMap: MutableMap<UUID, Int> = ConcurrentHashMap()
+ 
+     @JvmSynthetic
+     internal fun logEventHandleErr(event: Event, e: Exception, entity: RebarEntity<*>) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityStorage.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityStorage.kt
+index da0b7df2f..2b731ef1f 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityStorage.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/EntityStorage.kt
+@@ -2,6 +2,7 @@ package io.github.pylonmc.rebar.entity
+ 
+ import io.github.pylonmc.rebar.Rebar
+ import io.github.pylonmc.rebar.addon.RebarAddon
++import io.github.pylonmc.rebar.async.EntityDispatcher
+ import io.github.pylonmc.rebar.block.BlockStorage
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.event.RebarEntityAddEvent
+@@ -23,10 +24,10 @@ import org.bukkit.event.entity.EntityRemoveEvent
+ import org.bukkit.event.world.EntitiesLoadEvent
+ import org.bukkit.event.world.EntitiesUnloadEvent
+ import java.util.*
+-import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.locks.ReentrantReadWriteLock
+ import java.util.function.Consumer
+ import kotlin.random.Random
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Basically [BlockStorage], but for entities. Works on all the same principles.
+@@ -233,7 +234,7 @@ object EntityStorage : Listener {
+         entitiesByKey.getOrPut(entity.schema.key, ::mutableSetOf).add(entity)
+ 
+         // autosaving
+-        entityAutosaveTasks[entity.uuid] = Rebar.scope.launch {
++        entityAutosaveTasks[entity.uuid] = Rebar.scope.launch(EntityDispatcher(entity.entity)) {
+ 
+             // Wait a random delay before starting, this is to help smooth out lag from saving
+             delay(Random.nextLong(RebarConfig.ENTITY_DATA_AUTOSAVE_INTERVAL_SECONDS * 1000))
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/interfaces/TickingRebarEntity.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/interfaces/TickingRebarEntity.kt
+index a267e89fe..230b23ef8 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/interfaces/TickingRebarEntity.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/entity/interfaces/TickingRebarEntity.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.entity.interfaces
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.EntityDispatcher
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.entity.EntityListener
+ import io.github.pylonmc.rebar.entity.RebarEntity
+@@ -15,7 +16,7 @@ import kotlinx.coroutines.*
+ import org.bukkit.event.EventHandler
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+-import java.util.IdentityHashMap
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Represents an entity that 'ticks' (does something at a fixed time interval).
+@@ -78,7 +79,7 @@ interface TickingRebarEntity {
+ 
+         private val tickingEntityKey = rebarKey("ticking_entity_data")
+ 
+-        private val tickingEntities = IdentityHashMap<TickingRebarEntity, TickingEntityData>()
++        private val tickingEntities = ConcurrentHashMap<TickingRebarEntity, TickingEntityData>()
+ 
+         @EventHandler
+         private fun onAdded(event: RebarEntityAddEvent) {
+@@ -119,12 +120,12 @@ interface TickingRebarEntity {
+             tickingEntities[entity]?.job?.cancel()
+         }
+ 
+-        private val dispatchers = mutableMapOf<RebarEntitySchema, CoroutineDispatcher>()
+-
+         private fun startTicker(tickingEntity: TickingRebarEntity) {
+-            val dispatcher = dispatchers.getOrPut((tickingEntity as RebarEntity<*>).schema) {
+-                if (tickingEntity.isAsync) Dispatchers.Default
+-                else Rebar.mainThreadDispatcher
++            val rebarEntity = tickingEntity as RebarEntity<*>
++            val dispatcher = if (tickingEntity.isAsync) {
++                Dispatchers.Default
++            } else {
++                EntityDispatcher(rebarEntity.entity)
+             }
+             tickingEntities[tickingEntity]?.job = Rebar.scope.launch(dispatcher) {
+                 while (true) {
+@@ -135,7 +136,7 @@ interface TickingRebarEntity {
+                         if (e is CancellationException) {
+                             throw e
+                         }
+-                        withContext(Rebar.mainThreadDispatcher) {
++                        withContext(EntityDispatcher(rebarEntity.entity)) {
+                             EntityListener.logTickingErr(e, tickingEntity as RebarEntity<*>)
+                         }
+                     }
+-- 
+2.47.3
+

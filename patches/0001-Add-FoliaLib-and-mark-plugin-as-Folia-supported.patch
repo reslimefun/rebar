@@ -1,0 +1,50 @@
+From 38215f273437de1c8f9e65cb233b295597cc776f Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 1/15] Add FoliaLib and mark plugin as Folia-supported
+
+---
+ rebar/build.gradle.kts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/rebar/build.gradle.kts b/rebar/build.gradle.kts
+index 301ea1809..d51e88b43 100644
+--- a/rebar/build.gradle.kts
++++ b/rebar/build.gradle.kts
+@@ -25,6 +25,9 @@ repositories {
+     maven("https://jitpack.io") {
+         name = "JitPack"
+     }
++    maven("https://repo.tcoded.com/releases") {
++        name = "FoliaLib"
++    }
+ }
+ 
+ val minecraftVersion = providers.gradleProperty("minecraft.version").get()
+@@ -48,6 +51,7 @@ dependencies {
+     paperLibraryApi("xyz.xenondevs.invui:invui:$invuiVersion")
+     paperLibraryApi("xyz.xenondevs.invui:invui-kotlin:$invuiVersion")
+     compileOnly("me.clip:placeholderapi:$placeholderapiVersion")
++    implementation("com.tcoded:FoliaLib:0.5.1")
+     implementation("info.debatty:java-string-similarity:2.0.0")
+     implementation("org.bstats:bstats-bukkit:2.2.1")
+     paperLibrary("com.github.ben-manes.caffeine:caffeine:3.2.2")
+@@ -146,6 +150,7 @@ tasks.shadowJar {
+     exclude("org/jetbrains/annotations/**")
+ 
+     relocate("org.bstats", "io.github.pylonmc.rebar.bstats")
++    relocate("com.tcoded.folialib", "io.github.pylonmc.rebar.lib.folialib")
+ 
+     archiveBaseName = "rebar"
+     archiveClassifier = null
+@@ -161,6 +166,7 @@ paper {
+     version = project.version.toString()
+     authors = listOf("Rebar team")
+     apiVersion = minecraftVersion
++    foliaSupported = true
+     load = BukkitPluginDescription.PluginLoadOrder.STARTUP
+ 
+     serverDependencies {
+-- 
+2.47.3
+

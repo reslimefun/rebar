@@ -1,0 +1,403 @@
+From ba7c5a6f80fbf1828108ff2c2a919c68db54326e Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 08:25:12 +0700
+Subject: [PATCH 10/15] Add Folia debug command
+
+---
+ .../pylonmc/rebar/command/RebarCommand.kt     |  10 +
+ .../github/pylonmc/rebar/debug/FoliaDebug.kt  | 330 ++++++++++++++++++
+ rebar/src/main/resources/lang/en.yml          |   6 +
+ 3 files changed, 346 insertions(+)
+ create mode 100644 rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaDebug.kt
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
+index 96db51b7f..a22d84277 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
+@@ -15,6 +15,7 @@ import io.github.pylonmc.rebar.block.context.BlockCreateContext
+ import io.github.pylonmc.rebar.block.interfaces.SimpleRebarMultiblock
+ import io.github.pylonmc.rebar.content.debug.DebugWaxedWeatheredCutCopperStairs
+ import io.github.pylonmc.rebar.content.guide.RebarGuide
++import io.github.pylonmc.rebar.debug.FoliaDebug
+ import io.github.pylonmc.rebar.entity.display.transform.Rotation
+ import io.github.pylonmc.rebar.gametest.GameTestConfig
+ import io.github.pylonmc.rebar.i18n.RebarArgument
+@@ -682,6 +683,14 @@ private val versions = buildCommand("versions") {
+     }
+ }
+ 
++private val foliadebug = buildCommand("foliadebug") {
++    permission("rebar.command.foliadebug")
++    executes { sender ->
++        RebarMetrics.onCommandRun("/rb foliadebug")
++        FoliaDebug.start(sender)
++    }
++}
++
+ private val reloadlang = buildCommand("reloadlang") {
+     permission("rebar.command.reloadlang")
+     executes { sender ->
+@@ -715,6 +724,7 @@ internal val ROOT_COMMAND = buildCommand("rebar") {
+     then(fillMultiblock)
+     then(versions)
+     then(reloadlang)
++    then(foliadebug)
+ }
+ 
+ @JvmSynthetic
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaDebug.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaDebug.kt
+new file mode 100644
+index 000000000..a4118cf96
+--- /dev/null
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaDebug.kt
+@@ -0,0 +1,330 @@
++package io.github.pylonmc.rebar.debug
++
++import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
++import io.github.pylonmc.rebar.block.BlockStorage
++import io.github.pylonmc.rebar.block.RebarBlock
++import io.github.pylonmc.rebar.i18n.RebarArgument
++import io.github.pylonmc.rebar.block.interfaces.CulledRebarBlock
++import io.github.pylonmc.rebar.util.position.ChunkPosition
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.future.await
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import net.kyori.adventure.text.Component
++import org.bukkit.Bukkit
++import org.bukkit.Location
++import org.bukkit.command.CommandSender
++import java.io.File
++import java.time.Instant
++import java.time.ZoneOffset
++import java.time.format.DateTimeFormatter
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.logging.Level
++
++/**
++ * Runs a read-mostly smoke test of loaded Rebar blocks on their owning Folia regions.
++ *
++ * The command is intended to find thread ownership failures and broken block texture
++ * setup without requiring a player to manually interact with every block. It writes
++ * a Markdown report next to Pylon's data so the results can be inspected later.
++ */
++object FoliaDebug {
++
++    private val running = AtomicBoolean(false)
++
++    val reportFile: File
++        get() = File(
++            Bukkit.getPluginManager().getPlugin("Pylon")?.dataFolder ?: Rebar.dataFolder,
++            "report.md"
++        )
++
++    fun start(sender: CommandSender) {
++        if (!running.compareAndSet(false, true)) {
++            sender.sendMessage(Component.translatable("rebar.message.command.foliadebug.already-running"))
++            return
++        }
++
++        val file = reportFile
++        sender.sendMessage(
++            Component.translatable("rebar.message.command.foliadebug.started")
++                .arguments(RebarArgument.of("file", file.absolutePath))
++        )
++
++        Rebar.scope.launch {
++            try {
++                val report = runTests()
++                withContext(Dispatchers.IO) {
++                    file.parentFile?.mkdirs()
++                    file.writeText(report.toMarkdown())
++                }
++
++                val failed = report.failures.size
++                val passed = (report.checks - failed).coerceAtLeast(0)
++                sender.sendMessage(
++                    Component.translatable("rebar.message.command.foliadebug.completed")
++                        .arguments(
++                            RebarArgument.of("passed", passed),
++                            RebarArgument.of("failed", failed),
++                            RebarArgument.of("seconds", "%.2f".format(report.durationMillis / 1000.0)),
++                            RebarArgument.of("file", file.absolutePath)
++                        )
++                )
++            } catch (throwable: Throwable) {
++                Rebar.logger.log(Level.SEVERE, "Folia debug failed", throwable)
++                sender.sendMessage(
++                    Component.translatable("rebar.message.command.foliadebug.failed")
++                        .arguments(RebarArgument.of("error", throwable.message ?: throwable.javaClass.simpleName))
++                )
++            } finally {
++                running.set(false)
++            }
++        }
++    }
++
++    private suspend fun runTests(): Report {
++        val startedAt = Instant.now()
++        val startedNanos = System.nanoTime()
++
++        val chunks = BlockStorage.loadedChunks.toMutableSet()
++        val blocksByChunk = mutableMapOf<ChunkPosition, MutableList<RebarBlock>>()
++        for (block in BlockStorage.loadedRebarBlocks) {
++            val chunk = ChunkPosition(block.block.world, block.block.x shr 4, block.block.z shr 4)
++            chunks += chunk
++            blocksByChunk.getOrPut(chunk) { mutableListOf() }.add(block)
++        }
++
++        val sortedChunks = chunks.sortedWith(
++            compareBy<ChunkPosition>({ it.world?.name ?: "" }, { it.x }, { it.z })
++        )
++        val chunkReports = sortedChunks.associateWith { chunk ->
++            RegionReport(chunk, blocksByChunk[chunk].orEmpty().size)
++        }
++
++        val futures = sortedChunks.map { chunk ->
++            val regionReport = chunkReports.getValue(chunk)
++            val blocks = blocksByChunk[chunk].orEmpty()
++            val world = chunk.world
++            if (world == null) {
++                regionReport.fail("region.world", null, IllegalStateException("World is not loaded"))
++                return@map CompletableFuture.completedFuture(Unit)
++            }
++
++            val location = Location(world, chunk.x * 16.0 + 8.0, 64.0, chunk.z * 16.0 + 8.0)
++            val future = CompletableFuture<Unit>()
++            try {
++                Folia.scheduler.runAtLocation(location) {
++                    try {
++                        probeRegion(regionReport, blocks)
++                    } catch (throwable: Throwable) {
++                        regionReport.fail("region.probe", null, throwable)
++                    } finally {
++                        future.complete(Unit)
++                    }
++                }
++            } catch (throwable: Throwable) {
++                regionReport.fail("region.schedule", null, throwable)
++                future.complete(Unit)
++            }
++            future
++        }
++
++        val completed = withTimeoutOrNull(120_000) {
++            for (future in futures) {
++                future.await()
++            }
++            true
++        } != null
++
++        val finished = Instant.now()
++        return Report(
++            startedAt = startedAt,
++            finishedAt = finished,
++            durationMillis = (System.nanoTime() - startedNanos) / 1_000_000,
++            regions = sortedChunks.map(chunkReports::getValue),
++            timedOut = !completed
++        )
++    }
++
++    private fun probeRegion(report: RegionReport, blocks: List<RebarBlock>) {
++        val chunk = report.chunk
++        val world = chunk.world
++        if (world == null) {
++            report.fail("region.world", null, IllegalStateException("World is not loaded"))
++            return
++        }
++
++        report.check("region.ownership", null) {
++            check(Folia.isOwnedByCurrentRegion(world, chunk.x, chunk.z)) {
++                "Current thread does not own chunk ${chunk.x}, ${chunk.z} in ${world.name}"
++            }
++        }
++
++        for (block in blocks) {
++            report.check("block.state", block) {
++                block.block.blockData
++                block.block.state
++            }
++            report.check("block.storage", block) {
++                check(BlockStorage.get(block.block) === block) {
++                    "BlockStorage returned a different block for ${block.block.location}"
++                }
++            }
++            report.check("block.location", block) {
++                block.block.location
++                block.block.chunk
++            }
++            report.check("block.texture.entity", block) {
++                block.blockTextureEntity
++            }
++            report.check("block.texture.item", block) {
++                block.getBlockTextureItem()
++            }
++            report.check("block.texture.properties", block) {
++                block.getBlockTextureProperties()
++            }
++            report.check("block.texture.refresh", block) {
++                block.refreshBlockTextureItem()
++            }
++            report.check("block.texture.viewers", block) {
++                block.blockTextureEntity?.viewers
++                block.blockTextureEntity?.lightDelegatePositions
++            }
++            if (block is CulledRebarBlock) {
++                report.check("block.culling", block) {
++                    block.isCulledAsync
++                }
++            }
++        }
++    }
++
++    private data class Failure(
++        val test: String,
++        val block: RebarBlock?,
++        val error: Throwable
++    )
++
++    private class RegionReport(
++        val chunk: ChunkPosition,
++        val blocks: Int
++    ) {
++        val failures = mutableListOf<Failure>()
++        var checks = 0
++
++        fun check(test: String, block: RebarBlock?, action: () -> Unit) {
++            checks++
++            try {
++                action()
++            } catch (throwable: Throwable) {
++                failures += Failure(test, block, throwable)
++            }
++        }
++
++        fun fail(test: String, block: RebarBlock?, throwable: Throwable) {
++            checks++
++            failures += Failure(test, block, throwable)
++        }
++    }
++
++    private data class Report(
++        val startedAt: Instant,
++        val finishedAt: Instant,
++        val durationMillis: Long,
++        val regions: List<RegionReport>,
++        val timedOut: Boolean
++    ) {
++        val checks: Int
++            get() = regions.sumOf { it.checks } + if (timedOut) 1 else 0
++        val failures: List<Failure>
++            get() = buildList {
++                for (region in regions) {
++                    for (failure in region.failures) {
++                        add(failure)
++                    }
++                }
++                if (timedOut) {
++                    add(Failure("run.timeout", null, IllegalStateException("Folia debug timed out after 120 seconds")))
++                }
++            }
++
++        fun toMarkdown(): String = buildString {
++            val totalFailures = failures.size
++            val totalChecks = checks
++            val passed = (totalChecks - totalFailures).coerceAtLeast(0)
++
++            appendLine("# Folia Debug Report")
++            appendLine()
++            appendLine("| Property | Value |")
++            appendLine("| --- | --- |")
++            appendLine("| Generated | ${formatTime(finishedAt)} |")
++            appendLine("| Duration | ${"%.2f".format(durationMillis / 1000.0)}s |")
++            appendLine("| Server | ${Bukkit.getName()} ${Bukkit.getBukkitVersion()} |")
++            appendLine("| Rebar | ${Rebar.pluginMeta.version} |")
++            appendLine("| Pylon | ${Bukkit.getPluginManager().getPlugin("Pylon")?.pluginMeta?.version ?: "not loaded"} |")
++            appendLine("| Regions/chunks scanned | ${regions.size} |")
++            appendLine("| Rebar blocks scanned | ${regions.sumOf { it.blocks }} |")
++            appendLine("| Checks passed | $passed |")
++            appendLine("| Checks failed | $totalFailures |")
++            appendLine("| Timed out | ${if (timedOut) "yes" else "no"} |")
++            appendLine()
++            appendLine("## Failures")
++            appendLine()
++
++            if (totalFailures == 0) {
++                appendLine("No failures detected.")
++            } else {
++                var index = 0
++                for (region in regions) {
++                    for (failure in region.failures) {
++                        index++
++                        appendFailure(index, region, failure)
++                    }
++                }
++                if (timedOut) {
++                    index++
++                    appendLine("### $index. 'run.timeout'")
++                    appendLine()
++                    appendLine("The command exceeded its 120 second timeout.")
++                    appendLine()
++                }
++            }
++
++            appendLine()
++            appendLine("## Region summary")
++            appendLine()
++            appendLine("| World | Chunk | Blocks | Checks | Failures |")
++            appendLine("| --- | --- | ---: | ---: | ---: |")
++            for (region in regions) {
++                appendLine(
++                    "| ${region.chunk.world?.name ?: region.chunk.worldId} " +
++                        "| ${region.chunk.x}, ${region.chunk.z} " +
++                        "| ${region.blocks} " +
++                        "| ${region.checks} " +
++                        "| ${region.failures.size} |"
++                )
++            }
++        }
++
++        private fun StringBuilder.appendFailure(index: Int, region: RegionReport, failure: Failure) {
++            val block = failure.block
++            appendLine("### $index. '${failure.test}'")
++            appendLine()
++            appendLine("- World: '${region.chunk.world?.name ?: region.chunk.worldId}'")
++            appendLine("- Chunk: '${region.chunk.x}, ${region.chunk.z}'")
++            if (block != null) {
++                appendLine("- Block: '${block.schema.key}' at '${block.block.x}, ${block.block.y}, ${block.block.z}'")
++            }
++            appendLine("- Error: '${failure.error.javaClass.name}: ${failure.error.message ?: ""}'")
++            appendLine()
++            appendLine("```")
++            appendLine(failure.error.stackTraceToString().trimEnd())
++            appendLine("```")
++            appendLine()
++        }
++
++        private fun formatTime(instant: Instant): String =
++            DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(instant.atOffset(ZoneOffset.UTC))
++    }
++}
+diff --git a/rebar/src/main/resources/lang/en.yml b/rebar/src/main/resources/lang/en.yml
+index 610a73753..70001bf23 100644
+--- a/rebar/src/main/resources/lang/en.yml
++++ b/rebar/src/main/resources/lang/en.yml
+@@ -115,6 +115,12 @@ message:
+     reloadlang:
+       success: "<green>Language entries reloaded"
+ 
++    foliadebug:
++      started: "<yellow>Folia debug started. Report will be written to <white>%file%</white>"
++      already-running: "<red>A Folia debug run is already in progress"
++      completed: "<green>Folia debug finished: <white>%passed%</white> passed, <red>%failed%</red> failed in <white>%seconds%s</white>. Report: <white>%file%</white>"
++      failed: "<red>Folia debug failed: %error%"
++
+   wiring:
+     instructions: "<insn>Right click a port</insn> to connect, <insn>stop holding a wire</insn> or <insn>right click the original port</insn> to cancel"
+     wiring: "This will require %wires% wires (you have %total% wires)"
+-- 
+2.47.3
+

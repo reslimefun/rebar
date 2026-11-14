@@ -1,0 +1,645 @@
+From 7dedefb32988ccb1809f72a59a2da6c0a6ef3858 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 4/15] Run block systems on region threads
+
+---
+ .../pylonmc/rebar/block/BlockListener.kt      |  3 +-
+ .../pylonmc/rebar/block/BlockStorage.kt       |  5 +-
+ .../pylonmc/rebar/block/MultiblockCache.kt    | 62 +++++++++++--------
+ .../pylonmc/rebar/block/RebarBlockSchema.kt   |  3 +-
+ .../rebar/block/interfaces/CargoRebarBlock.kt |  9 +--
+ .../block/interfaces/DirectionalRebarBlock.kt |  5 +-
+ .../block/interfaces/ElectricRebarBlock.kt    |  5 +-
+ .../interfaces/EntityHolderRebarBlock.kt      |  5 +-
+ .../interfaces/FallingRebarBlockHandler.kt    |  3 +-
+ .../block/interfaces/FireRebarBlockHandler.kt |  5 +-
+ .../block/interfaces/FluidBufferRebarBlock.kt |  5 +-
+ .../block/interfaces/FluidTankRebarBlock.kt   |  5 +-
+ .../interfaces/GhostBlockHolderRebarBlock.kt  |  3 +-
+ .../rebar/block/interfaces/GuiRebarBlock.kt   |  5 +-
+ .../block/interfaces/LogisticRebarBlock.kt    |  5 +-
+ .../block/interfaces/ProcessorRebarBlock.kt   |  5 +-
+ .../interfaces/RecipeProcessorRebarBlock.kt   |  5 +-
+ .../block/interfaces/TickingRebarBlock.kt     | 20 +++---
+ 18 files changed, 92 insertions(+), 66 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockListener.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockListener.kt
+index 14bd41af1..881a2ab87 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockListener.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockListener.kt
+@@ -27,6 +27,7 @@ import org.bukkit.event.entity.EntityExplodeEvent
+ import org.bukkit.event.player.PlayerBucketEmptyEvent
+ import org.bukkit.event.world.StructureGrowEvent
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ 
+ /**
+@@ -40,7 +41,7 @@ internal object BlockListener : MultiListener {
+     private val blockErrMap: MutableMap<RebarBlock, Int> = WeakHashMap()
+ 
+     @JvmSynthetic
+-    internal val blockBreakProgressMap: MutableMap<BlockPosition, Float> = HashMap()
++    internal val blockBreakProgressMap: MutableMap<BlockPosition, Float> = ConcurrentHashMap()
+     
+     @MultiHandler(priorities = [ EventPriority.LOWEST, EventPriority.MONITOR ], ignoreCancelled = true)
+     private fun blockPlace(event: BlockPlaceEvent, priority: EventPriority) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockStorage.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockStorage.kt
+index 7ccb6ec43..d05bcfc32 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockStorage.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/BlockStorage.kt
+@@ -3,6 +3,7 @@ package io.github.pylonmc.rebar.block
+ 
+ import io.github.pylonmc.rebar.Rebar
+ import io.github.pylonmc.rebar.addon.RebarAddon
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.block.BlockStorage.breakBlock
+ import io.github.pylonmc.rebar.block.interfaces.BlockBreakRebarBlockHandler
+ import io.github.pylonmc.rebar.block.context.BlockBreakContext
+@@ -33,9 +34,9 @@ import org.bukkit.event.world.ChunkUnloadEvent
+ import org.bukkit.inventory.ItemStack
+ import org.bukkit.persistence.PersistentDataContainer
+ import java.util.*
+-import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.locks.ReentrantReadWriteLock
+ import kotlin.random.Random
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Welcome to the circus!
+@@ -605,7 +606,7 @@ object BlockStorage : Listener {
+             }
+ 
+             // autosaving
+-            chunkAutosaveTasks[event.chunk.position] = Rebar.scope.launch {
++            chunkAutosaveTasks[event.chunk.position] = Rebar.scope.launch(RegionDispatcher(event.chunk.getBlock(0, 0, 0).location)) {
+ 
+                 // Wait a random delay before starting, this is to help smooth out lag from saving
+                 delay(Random.nextLong(RebarConfig.BLOCK_DATA_AUTOSAVE_INTERVAL_SECONDS * 1000))
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/MultiblockCache.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/MultiblockCache.kt
+index 6867c2b0f..e7c00a73d 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/MultiblockCache.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/MultiblockCache.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.block
+ 
+ import com.destroystokyo.paper.event.block.BlockDestroyEvent
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.interfaces.RebarMultiblock
+ import io.github.pylonmc.rebar.event.*
+ import io.github.pylonmc.rebar.util.position.BlockPosition
+@@ -15,6 +16,7 @@ import org.bukkit.event.Listener
+ import org.bukkit.event.block.*
+ import org.bukkit.event.entity.EntityExplodeEvent
+ import org.bukkit.event.world.StructureGrowEvent
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * This class does a lot and is quite dense and complicated. Here's the summary of what it does:
+@@ -41,18 +43,18 @@ import org.bukkit.event.world.StructureGrowEvent
+  */
+ internal object MultiblockCache : Listener {
+ 
+-    private val multiblocksWithComponentsInChunk: MutableMap<ChunkPosition, MutableSet<BlockPosition>> = mutableMapOf()
+-    private val fullyLoadedMultiblocks: MutableSet<BlockPosition> = mutableSetOf()
++    private val multiblocksWithComponentsInChunk: MutableMap<ChunkPosition, MutableSet<BlockPosition>> = ConcurrentHashMap()
++    private val fullyLoadedMultiblocks: MutableSet<BlockPosition> = ConcurrentHashMap.newKeySet()
+ 
+     /**
+      * Multiblocks which need to be checked to make sure they're still formed next tick
+      */
+-    private val dirtyMultiblocks: MutableSet<BlockPosition> = mutableSetOf()
++    private val dirtyMultiblocks: MutableSet<BlockPosition> = ConcurrentHashMap.newKeySet()
+ 
+     /**
+       * Subset of fullyLoadedMultiblocks
+       */
+-    private val formedMultiblocks: MutableSet<BlockPosition> = mutableSetOf()
++    private val formedMultiblocks: MutableSet<BlockPosition> = ConcurrentHashMap.newKeySet()
+ 
+     /**
+      * Re-checks whether the dirty multiblocks are formed this tick.
+@@ -61,33 +63,39 @@ internal object MultiblockCache : Listener {
+         const val INTERVAL_TICKS: Long = 1
+ 
+         override fun run() {
+-            for (multiblockPosition in dirtyMultiblocks) {
+-                // For a multiblock to be formed, it must be fully loaded
+-                val multiblock = BlockStorage.getAs<RebarMultiblock>(multiblockPosition)
+-                if (multiblockPosition !in fullyLoadedMultiblocks) {
+-                    if (formedMultiblocks.remove(multiblockPosition) && multiblock != null) {
+-                        multiblock.onMultiblockUnformed(true)
+-                        RebarMultiblockUnformEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+-                    }
+-                    continue
++            for (multiblockPosition in dirtyMultiblocks.toSet()) {
++                Folia.runAt(multiblockPosition.block.location) {
++                    check(multiblockPosition)
++                    dirtyMultiblocks.remove(multiblockPosition)
+                 }
++            }
++        }
+ 
+-                if (multiblock != null && multiblock.checkFormed()) {
+-                    if (formedMultiblocks.add(multiblockPosition)) {
+-                        multiblock.onMultiblockFormed()
+-                        RebarMultiblockFormEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+-                    } else {
+-                        multiblock.onMultiblockRefreshed()
+-                        RebarMultiblockRefreshEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+-                    }
++        private fun check(multiblockPosition: BlockPosition) {
++            // For a multiblock to be formed, it must be fully loaded
++            val multiblock = BlockStorage.getAs<RebarMultiblock>(multiblockPosition)
++            if (multiblockPosition !in fullyLoadedMultiblocks) {
++                if (formedMultiblocks.remove(multiblockPosition) && multiblock != null) {
++                    multiblock.onMultiblockUnformed(true)
++                    RebarMultiblockUnformEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
++                }
++                return
++            }
++
++            if (multiblock != null && multiblock.checkFormed()) {
++                if (formedMultiblocks.add(multiblockPosition)) {
++                    multiblock.onMultiblockFormed()
++                    RebarMultiblockFormEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+                 } else {
+-                    if (formedMultiblocks.remove(multiblockPosition) && multiblock != null) {
+-                        multiblock.onMultiblockUnformed(false)
+-                        RebarMultiblockUnformEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+-                    }
++                    multiblock.onMultiblockRefreshed()
++                    RebarMultiblockRefreshEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
++                }
++            } else {
++                if (formedMultiblocks.remove(multiblockPosition) && multiblock != null) {
++                    multiblock.onMultiblockUnformed(false)
++                    RebarMultiblockUnformEvent(multiblockPosition.block, multiblock as RebarBlock).callEvent()
+                 }
+             }
+-            dirtyMultiblocks.clear()
+         }
+     }
+ 
+@@ -117,7 +125,7 @@ internal object MultiblockCache : Listener {
+         val chunks = multiblock.chunksOccupied
+         check(!chunks.isEmpty()) { "Your multiblock must occupy at least one chunk" }
+         for (chunk in chunks) {
+-            multiblocksWithComponentsInChunk.getOrPut(chunk) { mutableSetOf() }.add(multiblock.block.position)
++            multiblocksWithComponentsInChunk.computeIfAbsent(chunk) { ConcurrentHashMap.newKeySet() }.add(multiblock.block.position)
+         }
+ 
+         refreshFullyLoaded(multiblock)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/RebarBlockSchema.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/RebarBlockSchema.kt
+index 91eb61686..a9122a421 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/RebarBlockSchema.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/RebarBlockSchema.kt
+@@ -14,6 +14,7 @@ import org.bukkit.NamespacedKey
+ import org.bukkit.block.Block
+ import org.bukkit.persistence.PersistentDataContainer
+ import java.lang.invoke.MethodHandle
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Stores information about a Rebar block type, including its key, material, and class.
+@@ -90,6 +91,6 @@ class RebarBlockSchema(
+     companion object {
+ 
+         // This exists to avoid having to pass a key to the RebarBlock constructor
+-        internal val schemaCache: MutableMap<BlockPosition, RebarBlockSchema> = mutableMapOf()
++        internal val schemaCache: MutableMap<BlockPosition, RebarBlockSchema> = ConcurrentHashMap()
+     }
+ }
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/CargoRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/CargoRebarBlock.kt
+index 5ccb01200..ab79bebaa 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/CargoRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/CargoRebarBlock.kt
+@@ -2,6 +2,7 @@ package io.github.pylonmc.rebar.block.interfaces
+ 
+ import io.github.pylonmc.rebar.Rebar
+ import io.github.pylonmc.rebar.block.BlockStorage
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.block.RebarBlock
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.content.cargo.CargoDuct
+@@ -32,10 +33,10 @@ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import org.joml.Vector3d
+-import java.util.IdentityHashMap
+ import kotlin.collections.getOrPut
+ import kotlin.collections.iterator
+ import kotlin.math.min
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * If you are looking to allow logistics systems (including cargo) to add/remove items
+@@ -240,11 +241,11 @@ interface CargoRebarBlock : LogisticRebarBlock, EntityHolderRebarBlock {
+ 
+         private val cargoBlockKey = rebarKey("cargo_block_data")
+ 
+-        private val cargoBlocks = IdentityHashMap<CargoRebarBlock, CargoBlockData>()
+-        private val cargoTickers = IdentityHashMap<CargoRebarBlock, Job>()
++        private val cargoBlocks = ConcurrentHashMap<CargoRebarBlock, CargoBlockData>()
++        private val cargoTickers = ConcurrentHashMap<CargoRebarBlock, Job>()
+ 
+         private fun startTicker(block: CargoRebarBlock) {
+-            cargoTickers[block] = Rebar.scope.launch {
++            cargoTickers[block] = Rebar.scope.launch(RegionDispatcher(block.block.location)) {
+                 while (true) {
+                     delayTicks(RebarConfig.CARGO_TICK_INTERVAL.toLong())
+                     block.tickCargo()
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/DirectionalRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/DirectionalRebarBlock.kt
+index efba74e5b..91e79e893 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/DirectionalRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/DirectionalRebarBlock.kt
+@@ -12,6 +12,7 @@ import org.bukkit.event.EventHandler
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.IdentityHashMap
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Represents a block that has a specific facing direction.
+@@ -36,7 +37,7 @@ interface DirectionalRebarBlock : Keyed {
+     companion object : Listener {
+         private val directionalBlockKey = rebarKey("directional_block")
+ 
+-        private val directionalBlocks = IdentityHashMap<DirectionalRebarBlock, BlockFace>()
++        private val directionalBlocks = ConcurrentHashMap<DirectionalRebarBlock, BlockFace>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -62,4 +63,4 @@ interface DirectionalRebarBlock : Keyed {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ElectricRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ElectricRebarBlock.kt
+index b3bb968bb..b82fec9e0 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ElectricRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ElectricRebarBlock.kt
+@@ -16,6 +16,7 @@ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A block that holds [ElectricNode]s and can have electric ports. Prefer using [SimpleElectricRebarBlock] unless that doesn't fit your needs.
+@@ -70,7 +71,7 @@ interface ElectricRebarBlock : EntityHolderRebarBlock {
+         private val NODES_KEY = rebarKey("nodes")
+         private val NODES_TYPE = RebarSerializers.LIST.listTypeFrom(ElectricNode.PDC_TYPE)
+ 
+-        private val electricBlocks = IdentityHashMap<ElectricRebarBlock, MutableMap<String, ElectricNode>>()
++        private val electricBlocks = ConcurrentHashMap<ElectricRebarBlock, MutableMap<String, ElectricNode>>()
+ 
+         @EventHandler(priority = EventPriority.MONITOR)
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -113,4 +114,4 @@ interface ElectricRebarBlock : EntityHolderRebarBlock {
+ inline fun <reified E : ElectricNode> ElectricRebarBlock.getElectricNode(name: String): E? = getElectricNode(name, E::class.java)
+ 
+ @JvmSynthetic
+-inline fun <reified E : ElectricNode> ElectricRebarBlock.getElectricNodeOrThrow(name: String): E = getElectricNodeOrThrow(name, E::class.java)
+\ No newline at end of file
++inline fun <reified E : ElectricNode> ElectricRebarBlock.getElectricNodeOrThrow(name: String): E = getElectricNodeOrThrow(name, E::class.java)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/EntityHolderRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/EntityHolderRebarBlock.kt
+index 928d87c1b..1a0000e6f 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/EntityHolderRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/EntityHolderRebarBlock.kt
+@@ -22,6 +22,7 @@ import org.bukkit.persistence.PersistentDataContainer
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.*
+ import java.util.function.Consumer
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A block that has one or more associated Rebar entities. For example, a pedestal that
+@@ -139,7 +140,7 @@ interface EntityHolderRebarBlock {
+         val debugEntityType = RebarSerializers.MAP.mapTypeFrom(RebarSerializers.STRING, RebarSerializers.TAG_CONTAINER)
+ 
+         @JvmSynthetic
+-        internal val holders = IdentityHashMap<EntityHolderRebarBlock, MutableMap<String, UUID>>()
++        internal val holders = ConcurrentHashMap<EntityHolderRebarBlock, MutableMap<String, UUID>>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -198,4 +199,4 @@ interface EntityHolderRebarBlock {
+             holders[block]?.entries?.removeIf { it.value == event.entity.uniqueId }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FallingRebarBlockHandler.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FallingRebarBlockHandler.kt
+index aba820c85..2bab5df49 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FallingRebarBlockHandler.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FallingRebarBlockHandler.kt
+@@ -23,6 +23,7 @@ import org.bukkit.event.entity.EntityRemoveEvent
+ import org.bukkit.inventory.ItemStack
+ import org.bukkit.persistence.PersistentDataContainer
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Interface meant to be used for all Rebar blocks affected by gravity, like sand, gravel etc.
+@@ -105,7 +106,7 @@ interface FallingRebarBlockHandler {
+ 
+         val fallingBlockFallbackItemKey = rebarKey("fallback_item")
+ 
+-        private val fallMap = HashMap<UUID, Pair<FallingRebarBlockHandler, RebarFallingBlockEntity>>()
++        private val fallMap = ConcurrentHashMap<UUID, Pair<FallingRebarBlockHandler, RebarFallingBlockEntity>>()
+ 
+         @EventHandler(ignoreCancelled = true)
+         private fun entityBlockChange(event: EntityChangeBlockEvent) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FireRebarBlockHandler.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FireRebarBlockHandler.kt
+index 8e168693f..76e11f07a 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FireRebarBlockHandler.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FireRebarBlockHandler.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.block.interfaces
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.BlockListener
+ import io.github.pylonmc.rebar.block.BlockListener.logEventHandleErr
+ import io.github.pylonmc.rebar.block.BlockStorage
+@@ -127,7 +128,7 @@ interface FireRebarBlockHandler {
+             val canSpread = rebarBlock.onFireBurnBlock(event)
+             val sourceType = rebarBlock.block.type
+ 
+-            Bukkit.getScheduler().runTask(Rebar) { _ ->
++            Folia.runAtLater(rebarBlock.block.location, Runnable {
+                 if (event.block.type == sourceType) {
+                     if (canSpread) {
+                         trySpreadFire(rebarBlock, event.block)
+@@ -135,7 +136,7 @@ interface FireRebarBlockHandler {
+                         event.block.type = Material.AIR
+                     }
+                 }
+-            }
++            }, 1L)
+         }
+ 
+         private fun <T> trySpreadFire(sourceFire: T, spreadBlock: Block) where T : FireRebarBlockHandler, T : RebarBlock {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidBufferRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidBufferRebarBlock.kt
+index c5a4b8bbe..8bc71915a 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidBufferRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidBufferRebarBlock.kt
+@@ -12,6 +12,7 @@ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.*
+ import kotlin.math.max
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Allows for creating 'fluid buffers' in a block, which have a capacity
+@@ -167,7 +168,7 @@ interface FluidBufferRebarBlock : FluidRebarBlock {
+         private val fluidBuffersKey = rebarKey("buffer_fluid_block_fluid_buffers")
+         private val fluidBuffersType = RebarSerializers.MAP.mapTypeFrom(RebarSerializers.REBAR_FLUID, RebarSerializers.FLUID_BUFFER_DATA)
+ 
+-        private val bufferFluidBlocks = IdentityHashMap<FluidBufferRebarBlock, MutableMap<RebarFluid, FluidBufferData>>()
++        private val bufferFluidBlocks = ConcurrentHashMap<FluidBufferRebarBlock, MutableMap<RebarFluid, FluidBufferData>>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -193,4 +194,4 @@ interface FluidBufferRebarBlock : FluidRebarBlock {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidTankRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidTankRebarBlock.kt
+index ffac7fbbf..ce209f0b6 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidTankRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/FluidTankRebarBlock.kt
+@@ -13,6 +13,7 @@ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.*
+ import kotlin.math.max
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A common pattern is a 'fluid tank' which can only store one fluid at a
+@@ -220,7 +221,7 @@ interface FluidTankRebarBlock : FluidRebarBlock {
+ 
+         private val fluidTankKey = rebarKey("fluid_tank_data")
+ 
+-        private val fluidTankBlocks = IdentityHashMap<FluidTankRebarBlock, FluidTankData>()
++        private val fluidTankBlocks = ConcurrentHashMap<FluidTankRebarBlock, FluidTankData>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -246,4 +247,4 @@ interface FluidTankRebarBlock : FluidRebarBlock {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GhostBlockHolderRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GhostBlockHolderRebarBlock.kt
+index bc6b0bc85..54b00323e 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GhostBlockHolderRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GhostBlockHolderRebarBlock.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.block.interfaces
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.datatypes.RebarSerializers
+ import io.github.pylonmc.rebar.entity.EntityStorage
+@@ -417,7 +418,7 @@ interface GhostBlockHolderRebarBlock : EntityHolderRebarBlock {
+         }
+ 
+         var i = 0
+-        Rebar.scope.launch(Rebar.mainThreadDispatcher) {
++        Rebar.scope.launch(RegionDispatcher(block.location)) {
+             while (true) {
+                 if (vanillaGhostBlock != null && !vanillaGhostBlock.entity.isValid
+                     || rebarGhostBlock != null && !rebarGhostBlock.entity.isValid
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GuiRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GuiRebarBlock.kt
+index 070f4eefa..aa4940958 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GuiRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/GuiRebarBlock.kt
+@@ -19,6 +19,7 @@ import xyz.xenondevs.invui.gui.Gui
+ import xyz.xenondevs.invui.inventory.VirtualInventory
+ import xyz.xenondevs.invui.window.Window
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A simple interface that opens a GUI when the block is right clicked.
+@@ -84,7 +85,7 @@ interface GuiRebarBlock : NoVanillaInventoryRebarBlock, Keyed {
+     }
+ 
+     companion object : Listener {
+-        private val guiBlocks = IdentityHashMap<GuiRebarBlock, Gui>()
++        private val guiBlocks = ConcurrentHashMap<GuiRebarBlock, Gui>()
+ 
+         @EventHandler
+         private fun onPlace(event: RebarBlockPlaceEvent) {
+@@ -132,4 +133,4 @@ interface GuiRebarBlock : NoVanillaInventoryRebarBlock, Keyed {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/LogisticRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/LogisticRebarBlock.kt
+index 55cd87ff2..7827cb8d2 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/LogisticRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/LogisticRebarBlock.kt
+@@ -15,6 +15,7 @@ import xyz.xenondevs.invui.inventory.VirtualInventory
+ import java.util.IdentityHashMap
+ import kotlin.collections.contains
+ import kotlin.collections.getOrPut
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A block which can have items removed or added via a logistics system.
+@@ -72,7 +73,7 @@ interface LogisticRebarBlock {
+     @ApiStatus.Internal
+     companion object : Listener {
+ 
+-        private val logisticBlocks = IdentityHashMap<LogisticRebarBlock, MutableMap<String, LogisticGroup>>()
++        private val logisticBlocks = ConcurrentHashMap<LogisticRebarBlock, MutableMap<String, LogisticGroup>>()
+ 
+         @EventHandler
+         private fun onBreak(event: RebarBlockBreakEvent) {
+@@ -90,4 +91,4 @@ interface LogisticRebarBlock {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ProcessorRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ProcessorRebarBlock.kt
+index 7d2e734fb..ad2ce8e93 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ProcessorRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/ProcessorRebarBlock.kt
+@@ -12,6 +12,7 @@ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.IdentityHashMap
+ import kotlin.math.roundToInt
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * An interface that tracks progress of some kind of process, such as processing a
+@@ -113,7 +114,7 @@ interface ProcessorRebarBlock {
+ 
+         private val processorKey = rebarKey("processor_data")
+ 
+-        private val processorBlocks = IdentityHashMap<ProcessorRebarBlock, ProcessorData>()
++        private val processorBlocks = ConcurrentHashMap<ProcessorRebarBlock, ProcessorData>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -155,4 +156,4 @@ interface ProcessorRebarBlock {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/RecipeProcessorRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/RecipeProcessorRebarBlock.kt
+index aedf99a0c..d2b16158d 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/RecipeProcessorRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/RecipeProcessorRebarBlock.kt
+@@ -14,6 +14,7 @@ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.IdentityHashMap
+ import kotlin.let
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * An interface that stores and progresses a recipe.
+@@ -147,7 +148,7 @@ interface RecipeProcessorRebarBlock<T: RebarRecipe> {
+ 
+         private val recipeProcessorKey = rebarKey("recipe_processor_data")
+ 
+-        private val recipeProcessorBlocks = IdentityHashMap<RecipeProcessorRebarBlock<*>, RecipeProcessorData<*>>()
++        private val recipeProcessorBlocks = ConcurrentHashMap<RecipeProcessorRebarBlock<*>, RecipeProcessorData<*>>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -192,4 +193,4 @@ interface RecipeProcessorRebarBlock<T: RebarRecipe> {
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/TickingRebarBlock.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/TickingRebarBlock.kt
+index f623a83f0..9a35f93a8 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/TickingRebarBlock.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/block/interfaces/TickingRebarBlock.kt
+@@ -2,6 +2,7 @@ package io.github.pylonmc.rebar.block.interfaces
+ 
+ import io.github.pylonmc.rebar.Rebar
+ import io.github.pylonmc.rebar.async.ChunkScope
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.block.BlockListener
+ import io.github.pylonmc.rebar.block.BlockListener.logEventHandleErr
+ import io.github.pylonmc.rebar.block.RebarBlock
+@@ -18,6 +19,7 @@ import org.bukkit.event.EventHandler
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Represents a block that 'ticks' (does something at a fixed time interval).
+@@ -108,7 +110,7 @@ interface TickingRebarBlock {
+ 
+         private val tickingBlockKey = rebarKey("ticking_block_data")
+ 
+-        private val tickingBlocks = IdentityHashMap<TickingRebarBlock, TickingBlockData>()
++        private val tickingBlocks = ConcurrentHashMap<TickingRebarBlock, TickingBlockData>()
+ 
+         @EventHandler
+         private fun onDeserialize(event: RebarBlockDeserializeEvent) {
+@@ -173,20 +175,20 @@ interface TickingRebarBlock {
+             tickingBlocks[block]?.job?.cancel()
+         }
+ 
+-        private val dispatchers = mutableMapOf<RebarBlockSchema, CoroutineDispatcher>()
+-
+         private fun startTicker(tickingBlock: TickingRebarBlock) {
+             if (tickingBlock.tickingData.job != null) {
+                 tickingBlock.tickingData.job!!.cancel()
+             }
+ 
+             val rebarBlock = tickingBlock as RebarBlock
+-            val dispatcher = dispatchers.getOrPut(rebarBlock.schema) {
+-                if (tickingBlock.isAsync) Dispatchers.Default
+-                else Rebar.mainThreadDispatcher
++            val location = rebarBlock.block.location
++            val dispatcher = if (tickingBlock.isAsync) {
++                Dispatchers.Default
++            } else {
++                RegionDispatcher(location)
+             }
+-            val scope = ChunkScope(Rebar.scope.coroutineContext.createChildContext(), rebarBlock.block.chunk.position)
+-            tickingBlock.tickingData.job = scope.launch(dispatcher) {
++            val scope = ChunkScope(Rebar.scope.coroutineContext.createChildContext() + dispatcher, rebarBlock.block.chunk.position)
++            tickingBlock.tickingData.job = scope.launch {
+                 while (true) {
+                     delayTicks(tickingBlock.tickInterval.toLong())
+                     try {
+@@ -195,7 +197,7 @@ interface TickingRebarBlock {
+                         if (e is CancellationException) {
+                             throw e
+                         }
+-                        withContext(Rebar.mainThreadDispatcher) {
++                        withContext(RegionDispatcher(location)) {
+                             BlockListener.logEventHandleErr(null, e, tickingBlock as RebarBlock)
+                         }
+                     }
+-- 
+2.47.3
+

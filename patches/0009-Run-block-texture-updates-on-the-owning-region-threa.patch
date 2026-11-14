@@ -1,0 +1,97 @@
+From 73ba2af60dbc43a00d7456f675b7ef32b3145062 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 22:04:55 +0700
+Subject: [PATCH 9/15] Run block texture updates on the owning region thread
+
+---
+ .../nms/entity/BlockTextureEntityImpl.kt      | 37 +++++++++++++++++++
+ .../io/github/pylonmc/rebar/async/Folia.kt    |  9 +++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
+index 290f61bc0..230cc21b2 100644
+--- a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
++++ b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
+@@ -107,6 +107,9 @@ class BlockTextureEntityImpl : BlockTextureEntity, SyncedDataHolder {
+     private var lightingOffset: Vector3f = ZERO_VECTOR
+     private var lightingUpdateCooldown: Long = 0
+     private var lightingUpdateScheduled: Boolean = false
++    private var refreshQueued: Boolean = false
++    private var pendingStateRefresh: Boolean = false
++    private var pendingLightingRefresh: Boolean = false
+ 
+     /**
+      * The transformation of the texture entity needs to be centered on the bounding box of the block instead of the block center.
+@@ -314,8 +317,37 @@ class BlockTextureEntityImpl : BlockTextureEntity, SyncedDataHolder {
+         }
+     }
+ 
++    @Synchronized
++    private fun scheduleRefresh(state: Boolean = false, lighting: Boolean = false) {
++        if (state) pendingStateRefresh = true
++        if (lighting) pendingLightingRefresh = true
++        if (refreshQueued) return
++        refreshQueued = true
++
++        val scheduled = Folia.tryRunAt(block.block.location) {
++            synchronized(this) {
++                refreshQueued = false
++                val updateState = pendingStateRefresh
++                val updateLighting = pendingLightingRefresh
++                pendingStateRefresh = false
++                pendingLightingRefresh = false
++
++                if (updateState) tryUpdateState()
++                if (updateLighting) tryUpdateLighting()
++            }
++        }
++        if (!scheduled) {
++            refreshQueued = false
++        }
++    }
++
+     @Synchronized
+     fun tryUpdateLighting(): Boolean {
++        if (!Folia.isOwnedByCurrentRegion(block.block)) {
++            scheduleRefresh(lighting = true)
++            return false
++        }
++
+         // Require at least 1 tick between lighting update attempts, we cannot just ignore
+         // all lighting update attempts within 1 tick because we are dealing with multiple possible
+         // light locations, so at the worst it gets scheduled to update the next tick.
+@@ -362,6 +394,11 @@ class BlockTextureEntityImpl : BlockTextureEntity, SyncedDataHolder {
+ 
+     @Synchronized
+     fun tryUpdateState(): Boolean {
++        if (!Folia.isOwnedByCurrentRegion(block.block)) {
++            scheduleRefresh(state = true)
++            return false
++        }
++
+         if (!stateUpdated) {
+             val newState = (block.block as CraftBlock).blockState
+             if (newState === lastState) return false
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
+index a68571348..18b31e5db 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
+@@ -52,6 +52,15 @@ object Folia {
+         }
+     }
+ 
++    fun tryRunAt(location: Location, task: Runnable): Boolean {
++        return try {
++            scheduler.runAtLocation(location) { task.run() }
++            true
++        } catch (_: IllegalStateException) {
++            false
++        }
++    }
++
+     fun runAtLater(location: Location, task: Runnable, delayTicks: Long) {
+         try {
+             scheduler.runAtLocationLater(location, task, delayTicks.coerceAtLeast(1))
+-- 
+2.47.3
+

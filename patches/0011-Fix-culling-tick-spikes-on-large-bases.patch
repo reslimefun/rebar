@@ -1,0 +1,126 @@
+From 0872b6d2a8c83a05ed25f6766b02ee00c72a5ab4 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 09:54:40 +0700
+Subject: [PATCH 11/15] Fix culling tick spikes on large bases
+
+---
+ .../pylonmc/rebar/culling/PlayerCullingJob.kt | 52 +++++++++++++++----
+ 1 file changed, 41 insertions(+), 11 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
+index 0690e6862..706e87dec 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
+@@ -24,7 +24,6 @@ import org.bukkit.entity.Player
+ import org.bukkit.util.BoundingBox
+ import org.bukkit.util.Vector
+ import java.util.UUID
+-import java.util.concurrent.CopyOnWriteArraySet
+ import java.util.concurrent.ConcurrentHashMap
+ 
+ class PlayerCullingJob(
+@@ -60,7 +59,7 @@ class PlayerCullingJob(
+                     val distanceSquared = block.block.distanceSquared(feet)
+                     entity.addOrRefreshViewer(playerId, distanceSquared)
+                     visible[BlockPosition.asLong(block.block)] = block
+-                    entity.lightDelegatePositions.forEach { lightDelegates.getOrPut(it) { CopyOnWriteArraySet() }.add(block) }
++                    entity.lightDelegatePositions.forEach { lightDelegates.getOrPut(it) { ConcurrentHashMap.newKeySet() }.add(block) }
+                 }
+             }
+             delayTicks(RebarConfig.CullingEngineConfig.DISABLED_UPDATE_INTERVAL.toLong())
+@@ -80,20 +79,34 @@ class PlayerCullingJob(
+         if (player.hasCustomBlockTextures) {
+             query.addAll(blockTextureOctree.query(cullBox))
+         }
+-        visible.values.toSet().subtract(query.toSet()).forEach {
+-            it.blockTextureEntity?.removeViewer(playerId)
+-            if (it is CulledRebarBlock && it !is GroupCulledRebarBlock) {
+-                syncTasks[it] = false
++
++        var deadline = System.nanoTime() + MAX_WORK_NANOS
++        var processed = 0
++        suspend fun yieldIfNeeded() {
++            if ((++processed and WORK_CHECK_MASK) != 0) return
++            if (System.nanoTime() < deadline) return
++            delayTicks(1)
++            deadline = System.nanoTime() + MAX_WORK_NANOS
++        }
++
++        val queryKeys = query.mapTo(HashSet(query.size)) { BlockPosition.asLong(it.block) }
++        for ((key, block) in visible.entries.toList()) {
++            yieldIfNeeded()
++            if (key !in queryKeys) {
++                block.blockTextureEntity?.removeViewer(playerId)
++                if (block is CulledRebarBlock && block !is GroupCulledRebarBlock) {
++                    syncTasks[block] = false
++                }
++                visible.remove(key)
+             }
+         }
+-        visible.values.retainAll(query)
+ 
+         val cullingGroups = mutableSetOf<GroupCulledRebarBlock.CullingGroup>()
+ 
+         fun makeBlockVisible(block: RebarBlock, distanceSquared: Double) {
+             block.blockTextureEntity?.apply {
+                 addOrRefreshViewer(playerId, distanceSquared)
+-                lightDelegatePositions.forEach { lightDelegates.getOrPut(it) { CopyOnWriteArraySet() }.add(block) }
++                lightDelegatePositions.forEach { lightDelegates.getOrPut(it) { ConcurrentHashMap.newKeySet() }.add(block) }
+             }
+ 
+             if (block is GroupCulledRebarBlock) {
+@@ -128,13 +141,14 @@ class PlayerCullingJob(
+                     syncTasks[block] = false
+                 }
+             }
+-            visible.values.remove(block)
++            visible.remove(BlockPosition.asLong(block.block))
+         }
+ 
+         // First step go through all blocks in the query and determine if they should be shown or hidden
+         // If a block isn't a PylonGroupCulledBlock, either immediately change its visibility or schedule it if necessary (PylonCulledBlock's)
+         // If it is a PylonGroupCulledBlock, handle it in the next step
+         for (block in query) {
++            yieldIfNeeded()
+             if (!Folia.isOwnedByCurrentRegion(block.block)) continue
+             val entity = block.blockTextureEntity
+             val seen = when (block) {
+@@ -195,10 +209,23 @@ class PlayerCullingJob(
+         // If any one member of the group is visible, all members are visible
+         // This only affects the PylonCulledBlock aspect, block texture entities are never group culled
+         for (group in cullingGroups) {
+-            if (group.blocks.any { it !is RebarBlock || !Folia.isOwnedByCurrentRegion(it.block) }) continue
++            yieldIfNeeded()
++            var owned = true
++            for (member in group.blocks) {
++                yieldIfNeeded()
++                val rebarMember = member as? RebarBlock
++                if (rebarMember == null || !Folia.isOwnedByCurrentRegion(rebarMember.block)) {
++                    owned = false
++                    break
++                }
++            }
++            if (!owned) continue
++
+             var anyVisible = false
+             for (block in group.blocks) {
+-                if (block as RebarBlock in visible.values) {
++                yieldIfNeeded()
++                val rebarBlock = block as? RebarBlock ?: continue
++                if (visible.containsKey(BlockPosition.asLong(rebarBlock.block))) {
+                     anyVisible = true
+                     break
+                 }
+@@ -222,6 +249,9 @@ class PlayerCullingJob(
+     }
+ 
+     companion object {
++        private const val MAX_WORK_NANOS = 2_000_000L
++        private const val WORK_CHECK_MASK = 0x3F
++
+         internal val Player.cullingBoundingBox: BoundingBox
+             get() = run {
+                 val radius = when(hasBlockCulling) {
+-- 
+2.47.3
+

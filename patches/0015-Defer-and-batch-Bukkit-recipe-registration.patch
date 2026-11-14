@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 23:03:00 +0700
+Subject: [PATCH 15/15] Defer and batch Bukkit recipe registration
+
+---
+ rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt   | 16 ++++++++-----
+ .../io/github/pylonmc/rebar/recipe/RecipeType.kt   | 12 ++++++++--
+ 2 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+@@ -371,7 +371,7 @@
+     private fun loadRecipes() {
+         val start = System.currentTimeMillis()
+ 
+-        logger.info("Loading recipes...")
++        logger.info("Loading recipes for ${RebarRegistry.ADDONS.getValues().size} addons across ${RebarRegistry.RECIPE_TYPES.getValues().size} recipe types...")
+         for (type in RebarRegistry.RECIPE_TYPES) {
+             if (type !is ConfigurableRecipeType) continue
+             for (addon in RebarRegistry.ADDONS) {
+@@ -394,9 +394,9 @@
+             }
+         }
+ 
+-        RecipeType.processRecipeQueue()
+         val end = System.currentTimeMillis()
+-        logger.info("Loaded recipes in ${(end - start) / 1000.0}s")
++        val recipeCount = RebarRegistry.RECIPE_TYPES.getValues().sumOf { it.recipes.size }
++        logger.info("Loaded recipes in ${(end - start) / 1000.0}s (${recipeCount} recipes)")
+         RebarConfigurableRecipesLoadedEvent().callEvent()
+     }
+ 
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+@@ -224,9 +224,15 @@
+             }
+ 
+             if (recipeRegisterQueue.isNotEmpty()) {
+-                val registering = recipeRegisterQueue.toSet()
+-                recipeRegisterQueue.clear()
+-                Bukkit.addRecipes(registering)
++                val registering = recipeRegisterQueue.take(128).toSet()
++                recipeRegisterQueue.removeAll(registering)
++                try {
++                    Bukkit.addRecipes(registering)
++                } catch (exception: Exception) {
++                    recipeRegisterQueue.addAll(registering)
++                    Rebar.logger.severe("Failed to register ${registering.size} recipes; will retry")
++                    exception.printStackTrace()
++                }
+             }
+         }
+     }
+
+-- 
+2.47.3

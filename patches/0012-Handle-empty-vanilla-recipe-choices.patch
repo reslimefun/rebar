@@ -1,0 +1,159 @@
+From dde7534d98831626e1f8013477f519a98c4751df Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 16:08:42 +0700
+Subject: [PATCH 12/15] Handle empty vanilla recipe choices
+
+---
+ .../github/pylonmc/rebar/recipe/RecipeType.kt |  9 +++-
+ .../pylonmc/rebar/recipe/vanilla/Smithing.kt  | 47 +++++++++++--------
+ .../rebar/recipe/vanilla/VanillaRecipeType.kt |  7 +++
+ 3 files changed, 42 insertions(+), 21 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+index dc0893854..9cdb83031 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+@@ -167,7 +167,14 @@ open class RecipeType<T : RebarRecipe>(private val key: NamespacedKey) : Keyed,
+ 
+         @JvmSynthetic
+         internal fun addVanillaRecipes() {
+-            for (recipe in Bukkit.recipeIterator()) {
++            val iterator = Bukkit.recipeIterator()
++            while (iterator.hasNext()) {
++                val recipe = try {
++                    iterator.next()
++                } catch (exception: IllegalArgumentException) {
++                    Rebar.logger.warning("Skipping invalid vanilla recipe: ${exception.message}")
++                    continue
++                }
+                 // @formatter:off
+                 when (recipe) {
+                     is BlastingRecipe -> VANILLA_BLASTING.addNonRebarRecipe(BlastingRebarRecipe.fromVanilla(recipe))
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Smithing.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Smithing.kt
+index 99d8f5f9b..b2a8fb2ca 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Smithing.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Smithing.kt
+@@ -14,12 +14,19 @@ import io.papermc.paper.registry.RegistryKey
+ import org.bukkit.Material
+ import org.bukkit.NamespacedKey
+ import org.bukkit.inventory.ItemStack
++import org.bukkit.inventory.RecipeChoice
+ import org.bukkit.inventory.SmithingRecipe
+ import org.bukkit.inventory.SmithingTransformRecipe
+ import org.bukkit.inventory.SmithingTrimRecipe
+ import org.bukkit.inventory.meta.trim.TrimPattern
+ import xyz.xenondevs.invui.gui.Gui
+ 
++private fun ItemChoice?.toRepresentativeRecipeChoiceOrEmpty(): RecipeChoice =
++    this?.toRepresentativeRecipeChoice() ?: RecipeChoice.empty()
++
++private fun ItemChoice?.toDummyRecipeChoiceOrEmpty(): RecipeChoice =
++    this?.toDummyRecipeChoice() ?: RecipeChoice.empty()
++
+ /**
+  * The dummy form of [SmithingRebarRecipe]
+  * @see DummySmithingRecipeType
+@@ -82,21 +89,21 @@ sealed class SmithingRebarRecipe(
+  * Rebar's equivalent of [SmithingTransformRecipe]
+  */
+ class SmithingTransformRebarRecipe @JvmOverloads constructor(
+-    override val template: ItemChoice,
+-    override val base: ItemChoice,
+-    override val addition: ItemChoice,
++    override val template: ItemChoice?,
++    override val base: ItemChoice?,
++    override val addition: ItemChoice?,
+     result: FluidOrItem.Item,
+     copyDataComponents: Boolean,
+     key: NamespacedKey,
+-    override val bukkitRecipe: SmithingTransformRecipe = SmithingTransformRecipe(key, result.item, template.toRepresentativeRecipeChoice(), base.toRepresentativeRecipeChoice(), addition.toRepresentativeRecipeChoice(), copyDataComponents)
++    override val bukkitRecipe: SmithingTransformRecipe = SmithingTransformRecipe(key, result.item, template.toRepresentativeRecipeChoiceOrEmpty(), base.toRepresentativeRecipeChoiceOrEmpty(), addition.toRepresentativeRecipeChoiceOrEmpty(), copyDataComponents)
+ ) : SmithingRebarRecipe(result, copyDataComponents, key) {
+     companion object {
+         @JvmStatic
+         fun fromVanilla(recipe: SmithingTransformRecipe): SmithingTransformRebarRecipe {
+             return SmithingTransformRebarRecipe(
+-                recipe.template.toItemChoice(),
+-                recipe.base.toItemChoice(),
+-                recipe.addition.toItemChoice(),
++                recipe.template.toItemChoiceOrNull(),
++                recipe.base.toItemChoiceOrNull(),
++                recipe.addition.toItemChoiceOrNull(),
+                 FluidOrItem.of(recipe.result),
+                 recipe.willCopyDataComponents(),
+                 recipe.key,
+@@ -110,20 +117,20 @@ class SmithingTransformRebarRecipe @JvmOverloads constructor(
+  * Rebar's equivalent of [SmithingTrimRecipe]
+  */
+ class SmithingTrimRebarRecipe @JvmOverloads constructor(
+-    override val template: ItemChoice,
+-    override val base: ItemChoice,
+-    override val addition: ItemChoice,
++    override val template: ItemChoice?,
++    override val base: ItemChoice?,
++    override val addition: ItemChoice?,
+     val trimPattern: TrimPattern,
+     key: NamespacedKey,
+-    override val bukkitRecipe: SmithingTrimRecipe = SmithingTrimRecipe(key, template.toRepresentativeRecipeChoice(), base.toRepresentativeRecipeChoice(), addition.toRepresentativeRecipeChoice(), trimPattern)
++    override val bukkitRecipe: SmithingTrimRecipe = SmithingTrimRecipe(key, template.toRepresentativeRecipeChoiceOrEmpty(), base.toRepresentativeRecipeChoiceOrEmpty(), addition.toRepresentativeRecipeChoiceOrEmpty(), trimPattern)
+ ) : SmithingRebarRecipe(FluidOrItem.Item.EMPTY, true, key) {
+     companion object {
+         @JvmStatic
+         fun fromVanilla(recipe: SmithingTrimRecipe): SmithingTrimRebarRecipe {
+             return SmithingTrimRebarRecipe(
+-                recipe.template.toItemChoice(),
+-                recipe.base.toItemChoice(),
+-                recipe.addition.toItemChoice(),
++                recipe.template.toItemChoiceOrNull(),
++                recipe.base.toItemChoiceOrNull(),
++                recipe.addition.toItemChoiceOrNull(),
+                 recipe.trimPattern,
+                 recipe.key,
+                 recipe
+@@ -156,9 +163,9 @@ object SmithingTransformRecipeType : VanillaRecipeType<SmithingTransformRebarRec
+         return DummySmithingRebarRecipe(
+             recipe, SmithingTransformRecipe(
+                 dummyKey(recipe.key), recipe.bukkitRecipe.result,
+-                recipe.template.toDummyRecipeChoice(),
+-                recipe.base.toDummyRecipeChoice(),
+-                recipe.addition.toDummyRecipeChoice(),
++                recipe.template.toDummyRecipeChoiceOrEmpty(),
++                recipe.base.toDummyRecipeChoiceOrEmpty(),
++                recipe.addition.toDummyRecipeChoiceOrEmpty(),
+                 recipe.copyDataComponents
+             )
+         )
+@@ -185,9 +192,9 @@ object SmithingTrimRecipeType : VanillaRecipeType<SmithingTrimRebarRecipe, Dummy
+     override fun createDummyRecipeFor(recipe: SmithingTrimRebarRecipe): DummySmithingRebarRecipe {
+         return DummySmithingRebarRecipe(
+             recipe, SmithingTrimRecipe(
+-                dummyKey(recipe.key), recipe.template.toRepresentativeRecipeChoice(),
+-                recipe.base.toRepresentativeRecipeChoice(),
+-                recipe.addition.toRepresentativeRecipeChoice(),
++                dummyKey(recipe.key), recipe.template.toRepresentativeRecipeChoiceOrEmpty(),
++                recipe.base.toRepresentativeRecipeChoiceOrEmpty(),
++                recipe.addition.toRepresentativeRecipeChoiceOrEmpty(),
+                 recipe.trimPattern
+             )
+         )
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/VanillaRecipeType.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/VanillaRecipeType.kt
+index b90dfac90..ccc9c2d3e 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/VanillaRecipeType.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/VanillaRecipeType.kt
+@@ -134,6 +134,13 @@ sealed class VanillaRecipeType<T : BukkitRebarRecipe, D : DummyBukkitRebarRecipe
+     }
+ }
+ 
++@JvmSynthetic
++internal fun RecipeChoice.isEmptyRecipeChoice(): Boolean = this === RecipeChoice.empty()
++
++@JvmSynthetic
++internal fun RecipeChoice.toItemChoiceOrNull(): ItemChoice? =
++    if (isEmptyRecipeChoice()) null else toItemChoice()
++
+ @JvmSynthetic
+ internal fun RecipeChoice.toItemChoice(): ItemChoice {
+     return when (this) {
+-- 
+2.47.3
+

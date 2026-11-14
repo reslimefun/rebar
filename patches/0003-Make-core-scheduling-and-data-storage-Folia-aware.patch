@@ -1,0 +1,411 @@
+From c530666cd96f549aed4aefc784f823bff45a289e Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 3/15] Make core scheduling and data storage Folia-aware
+
+---
+ .../kotlin/io/github/pylonmc/rebar/Rebar.kt   |  8 ++-
+ .../github/pylonmc/rebar/gametest/GameTest.kt |  5 +-
+ .../i18n/CreativeActionTranslationHandler.kt  |  7 +--
+ .../pylonmc/rebar/i18n/RebarTranslator.kt     |  7 ++-
+ .../rebar/item/RebarInventoryTicker.kt        | 55 +++++++++++++++----
+ .../interfaces/InventoryEffectRebarItem.kt    | 12 ++--
+ .../pylonmc/rebar/item/research/Research.kt   |  3 +-
+ .../pylonmc/rebar/metrics/RebarMetrics.kt     |  3 +-
+ .../github/pylonmc/rebar/util/RebarUtils.kt   |  3 +-
+ .../pylonmc/rebar/world/WorldStorage.kt       | 22 +++++---
+ 10 files changed, 84 insertions(+), 41 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+index ecc8cbf3d..ee0cdb80e 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+@@ -5,6 +5,7 @@ package io.github.pylonmc.rebar
+ import io.github.pylonmc.rebar.addon.RebarAddon
+ import io.github.pylonmc.rebar.async.BukkitMainThreadDispatcher
+ import io.github.pylonmc.rebar.async.ChunkScope
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.async.PlayerScope
+ import io.github.pylonmc.rebar.block.*
+ import io.github.pylonmc.rebar.block.interfaces.*
+@@ -279,7 +280,9 @@ object Rebar : JavaPlugin(), RebarAddon {
+         WitchRebarEntityHandler.register(this)
+         ZombifiedPiglinRebarEntityHandler.register(this)
+ 
+-        Bukkit.getScheduler().runTaskTimer(this, RebarInventoryTicker(), 0, RebarConfig.INVENTORY_TICKER_BASE_RATE)
++        val inventoryTicker = RebarInventoryTicker()
++        pm.registerEvents(inventoryTicker, this)
++        Folia.scheduler.runTimer(inventoryTicker, 1L, RebarConfig.INVENTORY_TICKER_BASE_RATE)
+ 
+         if (RebarConfig.WailaConfig.ENABLED) {
+             pm.registerEvents(Waila, this)
+@@ -294,8 +297,7 @@ object Rebar : JavaPlugin(), RebarAddon {
+             BlockCullingEngine.syncCullingJob.start()
+         }
+ 
+-        Bukkit.getScheduler().runTaskTimer(
+-            this,
++        Folia.scheduler.runTimer(
+             MultiblockCache.MultiblockChecker,
+             MultiblockCache.MultiblockChecker.INTERVAL_TICKS,
+             MultiblockCache.MultiblockChecker.INTERVAL_TICKS
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/gametest/GameTest.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/gametest/GameTest.kt
+index a39ba8e01..974ccbf78 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/gametest/GameTest.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/gametest/GameTest.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.gametest
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.util.delayTicks
+ import io.github.pylonmc.rebar.util.position.BlockPosition
+ import kotlinx.coroutines.future.future
+@@ -58,7 +59,7 @@ class GameTest(
+      * Runs [runnable] on the main thread after waiting for the specified number of [ticks]
+      */
+     fun withDelay(ticks: Long, runnable: Runnable) {
+-        Rebar.scope.launch {
++        Rebar.scope.launch(RegionDispatcher(center.toLocation())) {
+             delayTicks(ticks)
+             runnable.run()
+         }
+@@ -97,7 +98,7 @@ class GameTest(
+     companion object {
+         @JvmSynthetic
+         internal fun submit(gameTest: GameTest, delay: Long): CompletableFuture<GameTestFailException?> {
+-            return Rebar.scope.future {
++            return Rebar.scope.future(RegionDispatcher(gameTest.center.toLocation())) {
+                 val chunks = mutableSetOf<Chunk>()
+                 for (x in gameTest.boundingBox.minX.toInt()..gameTest.boundingBox.maxX.toInt()) {
+                     for (z in gameTest.boundingBox.minZ.toInt()..gameTest.boundingBox.maxZ.toInt()) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/CreativeActionTranslationHandler.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/CreativeActionTranslationHandler.kt
+index 0ce6d47bd..4bbcbd165 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/CreativeActionTranslationHandler.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/CreativeActionTranslationHandler.kt
+@@ -1,9 +1,8 @@
+ package io.github.pylonmc.rebar.i18n
+ 
+-import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.nms.NmsAccessor
+ import io.github.pylonmc.rebar.resourcepack.armor.ArmorTextureEngine
+-import org.bukkit.Bukkit
+ import org.bukkit.entity.Player
+ import org.bukkit.event.Event
+ import org.bukkit.event.EventHandler
+@@ -21,10 +20,10 @@ internal object CreativeActionTranslationHandler : Listener {
+ 
+         if (e.slotType == SlotType.OUTSIDE) return
+         val player = e.whoClicked as? Player ?: return
+-        Bukkit.getScheduler().runTask(Rebar) { _ ->
++        Folia.runAtLater(player, Runnable {
+             if (!e.isCancelled) {
+                 NmsAccessor.instance.resendSlot(player, e.rawSlot)
+             }
+-        }
++        }, 1L)
+     }
+ }
+\ No newline at end of file
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/RebarTranslator.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/RebarTranslator.kt
+index e99e05ad9..599c92ccb 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/RebarTranslator.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/i18n/RebarTranslator.kt
+@@ -43,6 +43,7 @@ import java.util.jar.JarFile
+ import kotlin.io.path.exists
+ import kotlin.io.path.listDirectoryEntries
+ import kotlin.io.path.nameWithoutExtension
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * The [Translator] for a given [RebarAddon]. This translator handles the translation of
+@@ -55,12 +56,12 @@ class RebarTranslator private constructor(private val addon: RebarAddon) : Trans
+ 
+     private val addonNamespace = addon.key.namespace
+ 
+-    private val translations: MutableMap<Locale, ConfigSection> = mutableMapOf()
++    private val translations: MutableMap<Locale, ConfigSection> = ConcurrentHashMap()
+ 
+     val languages: Set<Locale>
+         get() = translations.keys
+ 
+-    private val translationCache = mutableMapOf<Pair<Locale, String>, Component>()
++    private val translationCache = ConcurrentHashMap<Pair<Locale, String>, Component>()
+ 
+     init {
+         // Copy builtin language files
+@@ -163,7 +164,7 @@ class RebarTranslator private constructor(private val addon: RebarAddon) : Trans
+     override fun translate(key: String, locale: Locale): MessageFormat? = null
+ 
+     companion object : Listener {
+-        private val translators = mutableMapOf<NamespacedKey, RebarTranslator>()
++        private val translators = ConcurrentHashMap<NamespacedKey, RebarTranslator>()
+ 
+         private val originalNameKey = rebarKey("translation_original_name")
+         private val originalLoreKey = rebarKey("translation_original_lore")
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/RebarInventoryTicker.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/RebarInventoryTicker.kt
+index 796afab22..d230fca02 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/RebarInventoryTicker.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/RebarInventoryTicker.kt
+@@ -1,19 +1,52 @@
+ package io.github.pylonmc.rebar.item
+ 
++import com.tcoded.folialib.wrapper.task.WrappedTask
++import io.github.pylonmc.rebar.async.Folia
++import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.item.interfaces.InventoryTickerRebarItem
+-import org.bukkit.Bukkit
++import org.bukkit.entity.Player
++import org.bukkit.event.EventHandler
++import org.bukkit.event.EventPriority
++import org.bukkit.event.Listener
++import org.bukkit.event.player.PlayerJoinEvent
++import org.bukkit.event.player.PlayerQuitEvent
++import java.util.UUID
++import java.util.concurrent.atomic.AtomicLong
++import java.util.concurrent.ConcurrentHashMap
++
++internal class RebarInventoryTicker : Runnable, Listener {
++    private val count = counter
+ 
+-internal class RebarInventoryTicker : Runnable {
+-    private var count = 0L
+     override fun run() {
+-        for (player in Bukkit.getOnlinePlayers()) {
+-            for (item in player.inventory) {
+-                val rebarItem = RebarItem.fromStack(item, InventoryTickerRebarItem::class.java)
+-                if (rebarItem is InventoryTickerRebarItem && count % rebarItem.baseTickInterval == 0L) {
+-                    rebarItem.onTick(player)
+-                }
++        counter.incrementAndGet()
++    }
++
++    private fun tick(player: Player) {
++        val currentCount = count.get()
++        for (item in player.inventory) {
++            val rebarItem = RebarItem.fromStack(item, InventoryTickerRebarItem::class.java)
++            if (rebarItem is InventoryTickerRebarItem && currentCount % rebarItem.baseTickInterval == 0L) {
++                rebarItem.onTick(player)
+             }
+         }
+-        count += 1L
+     }
+-}
+\ No newline at end of file
++
++    @EventHandler(priority = EventPriority.MONITOR)
++    private fun onPlayerJoin(event: PlayerJoinEvent) {
++        val player = event.player
++        tasks[player.uniqueId] = Folia.scheduler.runAtEntityTimer(player, Runnable { tick(player) }, 1L, RebarConfig.INVENTORY_TICKER_BASE_RATE)
++    }
++
++    @EventHandler(priority = EventPriority.MONITOR)
++    private fun onPlayerQuit(event: PlayerQuitEvent) {
++        tasks.remove(event.player.uniqueId)?.cancel()
++    }
++
++    companion object {
++        private val counter = AtomicLong()
++        private val tasks = ConcurrentHashMap<UUID, WrappedTask>()
++
++        @JvmStatic
++        fun counter(): Long = counter.get()
++    }
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/interfaces/InventoryEffectRebarItem.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/interfaces/InventoryEffectRebarItem.kt
+index 0f8afcf50..6b98c3026 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/interfaces/InventoryEffectRebarItem.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/interfaces/InventoryEffectRebarItem.kt
+@@ -1,26 +1,26 @@
+ package io.github.pylonmc.rebar.item.interfaces
+ 
+-import io.github.pylonmc.rebar.Rebar
++import com.tcoded.folialib.wrapper.task.WrappedTask
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.item.RebarItem
+-import org.bukkit.Bukkit
+ import org.bukkit.NamespacedKey
+ import org.bukkit.entity.Player
+ import org.bukkit.persistence.PersistentDataType
+-import org.bukkit.scheduler.BukkitTask
+ import org.jetbrains.annotations.MustBeInvokedByOverriders
+ import java.util.UUID
++import java.util.concurrent.ConcurrentHashMap
+ 
+ interface InventoryEffectRebarItem : InventoryTickerRebarItem {
+     @MustBeInvokedByOverriders
+     override fun onTick(player: Player) {
+-        tasks.putIfAbsent(itemKey, HashMap())
++        tasks.computeIfAbsent(itemKey) { ConcurrentHashMap() }
+         tasks[itemKey]!![player.uniqueId]?.cancel()
+         if (!player.persistentDataContainer.has(itemKey)) {
+             player.persistentDataContainer.set(itemKey, PersistentDataType.BOOLEAN, true)
+             onAddedToInventory(player)
+         }
+-        tasks[itemKey]!![player.uniqueId] = Bukkit.getScheduler().runTaskLater(Rebar.javaPlugin, Runnable {
++        tasks[itemKey]!![player.uniqueId] = Folia.scheduler.runAtEntityLater(player, Runnable {
+             player.persistentDataContainer.remove(itemKey)
+             onRemovedFromInventory(player)
+         }, baseTickInterval * RebarConfig.INVENTORY_TICKER_BASE_RATE + 1)
+@@ -47,6 +47,6 @@ interface InventoryEffectRebarItem : InventoryTickerRebarItem {
+         get() = NamespacedKey((this as RebarItem).key.namespace, key.key + "_effect")
+ 
+     companion object {
+-        private val tasks = HashMap<NamespacedKey, HashMap<UUID, BukkitTask>>()
++        private val tasks = ConcurrentHashMap<NamespacedKey, ConcurrentHashMap<UUID, WrappedTask>>()
+     }
+ }
+\ No newline at end of file
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
+index 13b95e075..adefa7a19 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.item.research
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.config.ConfigSection
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.config.adapter.ConfigAdapter
+@@ -115,7 +116,7 @@ class Research(
+ 
+             if (player.researchSounds) {
+                 for ((delay, sound) in RebarConfig.ResearchConfig.SOUNDS) {
+-                    Bukkit.getScheduler().runTaskLater(Rebar, Runnable {
++                    Folia.runAtLater(player, Runnable {
+                         player.playSound(sound.create(), Sound.Emitter.self())
+                     }, delay)
+                 }
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/metrics/RebarMetrics.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/metrics/RebarMetrics.kt
+index 2b85defbe..25ff3439e 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/metrics/RebarMetrics.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/metrics/RebarMetrics.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.metrics
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.config.ConfigSection
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.config.adapter.ConfigAdapter
+@@ -73,7 +74,7 @@ internal object RebarMetrics {
+             commandsRun
+         })
+ 
+-        Bukkit.getScheduler().runTaskTimerAsynchronously(Rebar, Runnable { save() }, 0L, RebarConfig.METRICS_SAVE_INTERVAL_TICKS)
++        Folia.scheduler.runTimerAsync(Runnable { save() }, 1L, RebarConfig.METRICS_SAVE_INTERVAL_TICKS)
+     }
+ 
+     fun save() {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/RebarUtils.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/RebarUtils.kt
+index 5eadf1546..a4851710d 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/RebarUtils.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/RebarUtils.kt
+@@ -5,6 +5,7 @@ package io.github.pylonmc.rebar.util
+ 
+ import com.google.common.base.Preconditions
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.addon.RebarAddon
+ import io.github.pylonmc.rebar.block.BlockListener
+ import io.github.pylonmc.rebar.config.ConfigSection
+@@ -727,7 +728,7 @@ fun getBlockBreakTicks(tool: ItemStack, block: Block)
+ /**
+  * Schedules the entity to be removed next tick
+  */
+-fun Entity.scheduleRemove() = Bukkit.getScheduler().runTask(Rebar, this::remove)
++fun Entity.scheduleRemove() = Folia.runAt(this) { remove() }
+ 
+ fun Block.getRelative(vector: Vector3i) = this.getRelative(vector.x, vector.y, vector.z)
+ 
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/world/WorldStorage.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/world/WorldStorage.kt
+index 23cc26e40..6bd95c4ae 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/world/WorldStorage.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/world/WorldStorage.kt
+@@ -1,10 +1,12 @@
+ package io.github.pylonmc.rebar.world
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
+ import org.bukkit.Bukkit
++import org.bukkit.Location
+ import org.bukkit.NamespacedKey
+ import org.bukkit.World
+ import org.bukkit.event.EventHandler
+@@ -16,6 +18,7 @@ import org.bukkit.persistence.PersistentDataType
+ import java.util.*
+ import java.util.function.Supplier
+ import kotlin.time.Duration.Companion.seconds
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Provides a wrapper around a [World]'s [PersistentDataContainer] that caches values in memory and periodically saves
+@@ -26,10 +29,10 @@ class WorldStorage private constructor(val worldId: UUID) {
+     val world: World
+         get() = Bukkit.getWorld(worldId)!!
+ 
+-    private val data = mutableMapOf<NamespacedKey, Pair<*, PersistentDataType<*, *>>>()
+-    private val dirtyData = mutableSetOf<NamespacedKey>()
++    private val data = ConcurrentHashMap<NamespacedKey, Pair<*, PersistentDataType<*, *>>>()
++    private val dirtyData = ConcurrentHashMap.newKeySet<NamespacedKey>()
+ 
+-    private val saveJob = Rebar.scope.launch {
++    private val saveJob = Rebar.scope.launch(RegionDispatcher(Location(world, 0.0, 0.0, 0.0))) {
+         while (true) {
+             delay(RebarConfig.WORLD_DATA_AUTOSAVE_INTERVAL_SECONDS.seconds)
+             saveAll()
+@@ -37,7 +40,7 @@ class WorldStorage private constructor(val worldId: UUID) {
+     }
+ 
+     operator fun <T : Any> get(key: NamespacedKey, type: PersistentDataType<*, T>): T? {
+-        val data = data.getOrPut(key) { world.persistentDataContainer.get(key, type) to type }.first
++        val data = data.computeIfAbsent(key) { world.persistentDataContainer.get(key, type) to type }.first
+         return type.complexType.cast(data)
+     }
+ 
+@@ -79,8 +82,9 @@ class WorldStorage private constructor(val worldId: UUID) {
+         get(key, type)
+     }
+ 
++    @Synchronized
+     fun saveAll() {
+-        for (key in dirtyData) {
++        for (key in dirtyData.toSet()) {
+             val pdc = world.persistentDataContainer
+             val unsavedData = data[key]
+             if (unsavedData == null || unsavedData.first == null) {
+@@ -89,15 +93,15 @@ class WorldStorage private constructor(val worldId: UUID) {
+                 @Suppress("UNCHECKED_CAST")
+                 pdc.set(key, unsavedData.second as PersistentDataType<*, Any>, unsavedData.first as Any)
+             }
++            dirtyData.remove(key)
+         }
+-        dirtyData.clear()
+     }
+ 
+     companion object : Listener {
+-        private val storages = mutableMapOf<UUID, WorldStorage>()
++        private val storages = ConcurrentHashMap<UUID, WorldStorage>()
+ 
+         fun getStorage(world: World): WorldStorage {
+-            return storages.getOrPut(world.uid) { WorldStorage(world.uid) }
++            return storages.computeIfAbsent(world.uid) { WorldStorage(world.uid) }
+         }
+ 
+         @EventHandler(priority = EventPriority.MONITOR)
+@@ -118,4 +122,4 @@ class WorldStorage private constructor(val worldId: UUID) {
+ 
+ @get:JvmSynthetic
+ val World.storage: WorldStorage
+-    get() = WorldStorage.getStorage(this)
+\ No newline at end of file
++    get() = WorldStorage.getStorage(this)
+-- 
+2.47.3
+

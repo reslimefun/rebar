@@ -1,0 +1,43 @@
+From e0716b20d009e5843ba9b81087b305ae37bb5cf4 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 21:22:41 +0700
+Subject: [PATCH 8/15] Fix player culling coroutine startup race
+
+---
+ .../github/pylonmc/rebar/culling/BlockCullingEngine.kt | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
+index e3421a363..3e3d8495a 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
+@@ -22,6 +22,7 @@ import io.papermc.paper.event.world.border.WorldBorderBoundsChangeEvent
+ import io.papermc.paper.event.world.border.WorldBorderCenterChangeEvent
+ import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import org.bukkit.Bukkit
+ import org.bukkit.World
+@@ -254,11 +255,16 @@ object BlockCullingEngine : Listener {
+         if (!RebarConfig.CullingEngineConfig.ENABLED || jobs.containsKey(playerId) || !player.isValid) return
+ 
+         val job = PlayerCullingJob(playerId)
+-        jobs[playerId] = job to Rebar.scope.launch(EntityDispatcher(player)) {
+-            while (true) {
++        val coroutine = Rebar.scope.launch(EntityDispatcher(player), start = CoroutineStart.LAZY) {
++            while (isActive) {
+                 job.run()
+             }
+         }
++        if (jobs.putIfAbsent(playerId, job to coroutine) != null) {
++            coroutine.cancel()
++            return
++        }
++        coroutine.start()
+     }
+ 
+     @JvmSynthetic
+-- 
+2.47.3
+

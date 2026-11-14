@@ -1,0 +1,729 @@
+From a457829a13e1a028c938d92616362e58367b5eec Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 6/15] Make fluid, electricity, logistics, and culling
+ Folia-aware
+
+---
+ .../rebar/culling/BlockCullingEngine.kt       | 65 +++++++++++--------
+ .../pylonmc/rebar/culling/PlayerCullingJob.kt |  8 ++-
+ .../rebar/electricity/ElectricityManager.kt   | 15 +++--
+ .../electricity/WireConnectionService.kt      | 26 ++++----
+ .../pylonmc/rebar/fluid/FluidManager.kt       | 22 ++++---
+ .../placement/FluidPipePlacementService.kt    | 12 ++--
+ .../fluid/placement/FluidPipePlacementTask.kt |  9 ++-
+ .../pylonmc/rebar/logistics/CargoRoutes.kt    |  9 +--
+ .../pylonmc/rebar/util/ConfettiParticle.kt    |  8 +--
+ .../io/github/pylonmc/rebar/util/Octree.kt    |  7 ++
+ .../io/github/pylonmc/rebar/waila/Waila.kt    | 21 ++++--
+ 11 files changed, 126 insertions(+), 76 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
+index 4b26bdd44..e3421a363 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/BlockCullingEngine.kt
+@@ -4,6 +4,8 @@ import com.destroystokyo.paper.event.block.BlockDestroyEvent
+ import com.github.benmanes.caffeine.cache.Cache
+ import com.github.benmanes.caffeine.cache.Caffeine
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.EntityDispatcher
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.RebarBlock
+ import io.github.pylonmc.rebar.block.interfaces.CulledRebarBlock
+ import io.github.pylonmc.rebar.block.interfaces.GroupCulledRebarBlock
+@@ -19,7 +21,6 @@ import io.github.pylonmc.rebar.util.rebarKey
+ import io.papermc.paper.event.world.border.WorldBorderBoundsChangeEvent
+ import io.papermc.paper.event.world.border.WorldBorderCenterChangeEvent
+ import kotlinx.coroutines.CoroutineStart
+-import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import org.bukkit.Bukkit
+@@ -45,29 +46,29 @@ import org.jetbrains.annotations.ApiStatus
+ import java.lang.invoke.MethodHandles
+ import java.time.Duration
+ import java.util.UUID
+-import java.util.concurrent.ConcurrentHashMap
+ import kotlin.collections.Map.Entry
+ import kotlin.math.ceil
++import java.util.concurrent.ConcurrentHashMap
+ 
+ object BlockCullingEngine : Listener {
+ 
+     val cullingEnabledKey = rebarKey("block_culling_enabled")
+     val cullingConfigKey = rebarKey("block_culling_config")
+ 
+-    private val playerConfigCache = mutableMapOf<UUID, PlayerCullingConfig>()
++    private val playerConfigCache = ConcurrentHashMap<UUID, PlayerCullingConfig>()
+ 
+     private val invertedVisibility = Class.forName("org.bukkit.craftbukkit.entity.CraftPlayer").let {
+         MethodHandles.privateLookupIn(it, MethodHandles.lookup()).unreflectVarHandle(it.getDeclaredField("invertedVisibilityEntities"))
+     }
+-    private val invertedVisibilityCache = mutableMapOf<UUID, MutableMap<UUID, *>>()
++    private val invertedVisibilityCache = ConcurrentHashMap<UUID, MutableMap<UUID, *>>()
+ 
+-    internal val occludingCache = mutableMapOf<UUID, MutableMap<Long, ChunkData>>()
++    internal val occludingCache = ConcurrentHashMap<UUID, MutableMap<Long, ChunkData>>()
+ 
+     @JvmSynthetic @ApiStatus.Internal
+-    val blockTextureOctrees = mutableMapOf<UUID, Octree<RebarBlock>>()
+-    internal val culledBlockOctrees = mutableMapOf<UUID, Octree<RebarBlock>>()
++    val blockTextureOctrees = ConcurrentHashMap<UUID, Octree<RebarBlock>>()
++    internal val culledBlockOctrees = ConcurrentHashMap<UUID, Octree<RebarBlock>>()
+ 
+-    private val jobs = mutableMapOf<UUID, Pair<PlayerCullingJob, Job>>()
++    private val jobs = ConcurrentHashMap<UUID, Pair<PlayerCullingJob, Job>>()
+     internal val syncJobTasks = ConcurrentHashMap<UUID, MutableMap<CulledRebarBlock, Boolean>>()
+     internal val syncJobGroupTasks = ConcurrentHashMap<UUID, MutableMap<GroupCulledRebarBlock, MutableMap<GroupCulledRebarBlock.CullingGroup, Boolean>>>()
+ 
+@@ -114,28 +115,38 @@ object BlockCullingEngine : Listener {
+ 
+             for ((uuid, tasks) in syncJobTasks) {
+                 val player = Bukkit.getPlayer(uuid) ?: continue
+-                for ((block, shouldShow) in tasks) {
+-                    if (shouldShow) {
+-                        block.onVisible(player)
+-                    } else {
+-                        block.onCulled(player)
++                val taskSnapshot = tasks.entries.toList()
++                Rebar.scope.launch(EntityDispatcher(player)) {
++                    for ((block, shouldShow) in taskSnapshot) {
++                        val rebarBlock = block as? RebarBlock ?: continue
++                        if (!Folia.isOwnedByCurrentRegion(rebarBlock.block)) continue
++                        if (shouldShow) {
++                            block.onVisible(player)
++                        } else {
++                            block.onCulled(player)
++                        }
+                     }
++                    tasks.clear()
+                 }
+-                tasks.clear()
+             }
+ 
+             for ((uuid, groupTasks) in syncJobGroupTasks) {
+                 val player = Bukkit.getPlayer(uuid) ?: continue
+-                for ((block, tasks) in groupTasks) {
+-                    for ((group, shouldShow) in tasks) {
+-                        if (shouldShow) {
+-                            block.onGroupVisible(player, group)
+-                        } else {
+-                            block.onGroupCulled(player, group)
++                val taskSnapshot = groupTasks.entries.toList()
++                Rebar.scope.launch(EntityDispatcher(player)) {
++                    for ((block, tasks) in taskSnapshot) {
++                        val rebarBlock = block as? RebarBlock ?: continue
++                        if (!Folia.isOwnedByCurrentRegion(rebarBlock.block)) continue
++                        for ((group, shouldShow) in tasks) {
++                            if (shouldShow) {
++                                block.onGroupVisible(player, group)
++                            } else {
++                                block.onGroupCulled(player, group)
++                            }
+                         }
+                     }
++                    groupTasks.clear()
+                 }
+-                groupTasks.clear()
+             }
+ 
+             tick++
+@@ -194,6 +205,8 @@ object BlockCullingEngine : Listener {
+     internal fun insert(block: RebarBlock) {
+         if (!RebarConfig.CullingEngineConfig.ENABLED) return
+         if (RebarConfig.BlockTextureConfig.ENABLED && !block.disableBlockTextureEntity) {
++            // Initialise the texture entity on the block's region thread before the culling job can use it
++            block.blockTextureEntity
+             getOctree(block.block.world, blockTextureOctrees).insert(block)
+         }
+         if (block is CulledRebarBlock) {
+@@ -241,7 +254,7 @@ object BlockCullingEngine : Listener {
+         if (!RebarConfig.CullingEngineConfig.ENABLED || jobs.containsKey(playerId) || !player.isValid) return
+ 
+         val job = PlayerCullingJob(playerId)
+-        jobs[playerId] = job to Rebar.scope.launch(Dispatchers.Default) {
++        jobs[playerId] = job to Rebar.scope.launch(EntityDispatcher(player)) {
+             while (true) {
+                 job.run()
+             }
+@@ -262,14 +275,14 @@ object BlockCullingEngine : Listener {
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+     private fun onWorldLoad(event: WorldLoadEvent) {
+-        occludingCache[event.world.uid] = mutableMapOf()
++        occludingCache[event.world.uid] = ConcurrentHashMap()
+         getOctree(event.world, blockTextureOctrees)
+         getOctree(event.world, culledBlockOctrees)
+     }
+ 
+     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+     private fun onWorldBorderChangeSize(event: WorldBorderBoundsChangeEvent) {
+-        Bukkit.getScheduler().runTask(Rebar) { _ ->
++        Folia.runGlobal {
+             getOctree(event.world, blockTextureOctrees).resize(event.world.octreeBounds)
+             getOctree(event.world, culledBlockOctrees).resize(event.world.octreeBounds)
+         }
+@@ -277,7 +290,7 @@ object BlockCullingEngine : Listener {
+ 
+     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+     private fun onWorldBorderChangeCenter(event: WorldBorderCenterChangeEvent) {
+-        Bukkit.getScheduler().runTask(Rebar) { _ ->
++        Folia.runGlobal {
+             getOctree(event.world, blockTextureOctrees).resize(event.world.octreeBounds)
+             getOctree(event.world, culledBlockOctrees).resize(event.world.octreeBounds)
+         }
+@@ -285,7 +298,7 @@ object BlockCullingEngine : Listener {
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+     private fun onPlayerJoin(event: PlayerJoinEvent) {
+-        Bukkit.getScheduler().runTaskLater(Rebar, { -> launchCullingJob(event.player) }, 20L)
++        Folia.runAtLater(event.player, { launchCullingJob(event.player) }, 20L)
+     }
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
+index 93f658678..0690e6862 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/culling/PlayerCullingJob.kt
+@@ -1,5 +1,6 @@
+ package io.github.pylonmc.rebar.culling
+ 
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.RebarBlock
+ import io.github.pylonmc.rebar.block.interfaces.CulledRebarBlock
+ import io.github.pylonmc.rebar.block.interfaces.GroupCulledRebarBlock
+@@ -23,8 +24,8 @@ import org.bukkit.entity.Player
+ import org.bukkit.util.BoundingBox
+ import org.bukkit.util.Vector
+ import java.util.UUID
+-import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.CopyOnWriteArraySet
++import java.util.concurrent.ConcurrentHashMap
+ 
+ class PlayerCullingJob(
+     val playerId: UUID,
+@@ -66,7 +67,7 @@ class PlayerCullingJob(
+             return
+         }
+ 
+-        val occludingCache = occludingCache.getOrPut(world.uid) { mutableMapOf() }
++        val occludingCache = occludingCache.getOrPut(world.uid) { ConcurrentHashMap() }
+         val syncTasks = syncJobTasks.getOrPut(playerId) { ConcurrentHashMap() }
+         val syncGroupTasks = syncJobGroupTasks.getOrPut(playerId) { ConcurrentHashMap() }
+ 
+@@ -134,6 +135,7 @@ class PlayerCullingJob(
+         // If a block isn't a PylonGroupCulledBlock, either immediately change its visibility or schedule it if necessary (PylonCulledBlock's)
+         // If it is a PylonGroupCulledBlock, handle it in the next step
+         for (block in query) {
++            if (!Folia.isOwnedByCurrentRegion(block.block)) continue
+             val entity = block.blockTextureEntity
+             val seen = when (block) {
+                 is CulledRebarBlock -> block.isVisible(player)
+@@ -173,6 +175,7 @@ class PlayerCullingJob(
+                 val y = current.blockY
+                 val z = current.blockZ
+ 
++                if (!Folia.isOwnedByCurrentRegion(world, x shr 4, z shr 4)) continue
+                 val chunkPos = Chunk.getChunkKey(x shr 4, z shr 4)
+                 val occludes = occludingCache.getOrPut(chunkPos) { ChunkData() }.isOccluding(world, x, y, z)
+                 if (occludes && ++occluding > config.maxOccludingCount) {
+@@ -192,6 +195,7 @@ class PlayerCullingJob(
+         // If any one member of the group is visible, all members are visible
+         // This only affects the PylonCulledBlock aspect, block texture entities are never group culled
+         for (group in cullingGroups) {
++            if (group.blocks.any { it !is RebarBlock || !Folia.isOwnedByCurrentRegion(it.block) }) continue
+             var anyVisible = false
+             for (block in group.blocks) {
+                 if (block as RebarBlock in visible.values) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/ElectricityManager.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/ElectricityManager.kt
+index adcdbe054..b4b28bd11 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/ElectricityManager.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/ElectricityManager.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.electricity
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.electricity.nodes.ElectricNode
+ import io.github.pylonmc.rebar.event.RebarElectricNodeAddEvent
+@@ -9,12 +10,13 @@ import io.github.pylonmc.rebar.util.delayTicks
+ import kotlinx.coroutines.launch
+ import java.util.UUID
+ import kotlin.collections.ArrayDeque
++import java.util.concurrent.ConcurrentHashMap
+ 
+ object ElectricityManager {
+ 
+-    private val networks = mutableSetOf<ElectricNetwork>()
++    private val networks = ConcurrentHashMap.newKeySet<ElectricNetwork>()
+ 
+-    private val nodes = mutableMapOf<UUID, ElectricNode>()
++    private val nodes = ConcurrentHashMap<UUID, ElectricNode>()
+ 
+     @JvmStatic
+     @get:JvmName("dontAutoTickNetworks")
+@@ -25,8 +27,13 @@ object ElectricityManager {
+         Rebar.scope.launch {
+             while (true) {
+                 if (!dontAutoTickNetworks) {
+-                    @Suppress("DEPRECATION")
+-                    tick()
++                    for (network in networks.toSet()) {
++                        val anchor = network.nodes.firstOrNull()?.block ?: continue
++                        Folia.runAt(anchor.toLocation()) {
++                            @Suppress("DEPRECATION")
++                            network.tick()
++                        }
++                    }
+                 }
+                 delayTicks(RebarConfig.ELECTRICITY_TICK_INTERVAL.toLong())
+             }
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/WireConnectionService.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/WireConnectionService.kt
+index f3a8f4e79..29e0876e9 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/WireConnectionService.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/electricity/WireConnectionService.kt
+@@ -1,6 +1,8 @@
+ package io.github.pylonmc.rebar.electricity
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.EntityDispatcher
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.config.RebarConfig
+ import io.github.pylonmc.rebar.electricity.nodes.ElectricPortEntity
+ import io.github.pylonmc.rebar.entity.EntityStorage
+@@ -28,16 +30,17 @@ import org.bukkit.inventory.EquipmentSlot
+ import org.bukkit.util.Vector
+ import org.joml.Vector3f
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ object WireConnectionService : Listener {
+ 
+-    private val connecting = mutableMapOf<UUID, WireEntity>()
+-    private val jobs = mutableMapOf<UUID, Job>()
++    private val connecting = ConcurrentHashMap<UUID, WireEntity>()
++    private val jobs = ConcurrentHashMap<UUID, Job>()
+ 
+     @JvmStatic
+     fun startConnectingWire(player: Player, wire: WireEntity) {
+         connecting[player.uniqueId] = wire
+-        jobs[player.uniqueId] = Rebar.scope.launch {
++        jobs[player.uniqueId] = Rebar.scope.launch(EntityDispatcher(player)) {
+             while (true) {
+                 when (val connection = wire.canConnect()) {
+                     is Either.Left -> {
+@@ -122,16 +125,17 @@ object WireConnectionService : Listener {
+ 
+     @EventHandler
+     private fun onBlockPlace(@Suppress("unused") unused: BlockPlaceEvent) {
+-        Rebar.scope.launch {
+-            delayTicks(1)
+-            for (wire in WireEntity.loadedWires) {
+-                if (wire.isObstructed && !wire.isHeldByPlayer) {
+-                    val loc = wire.port.location
+-                    loc.world.dropItemNaturally(loc, wire.wire.createNewItemStack(wire.wireCount))
+-                    wire.remove()
++        Folia.runGlobalLater(Runnable {
++            for (wire in WireEntity.loadedWires.toList()) {
++                Folia.runAt(wire.port.location) {
++                    if (wire.isObstructed && !wire.isHeldByPlayer) {
++                        val loc = wire.port.location
++                        loc.world.dropItemNaturally(loc, wire.wire.createNewItemStack(wire.wireCount))
++                        wire.remove()
++                    }
+                 }
+             }
+-        }
++        }, 1L)
+     }
+ 
+     @EventHandler(priority = EventPriority.LOWEST)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/FluidManager.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/FluidManager.kt
+index a372fa318..353d3c762 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/FluidManager.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/FluidManager.kt
+@@ -1,6 +1,7 @@
+ package io.github.pylonmc.rebar.fluid
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import io.github.pylonmc.rebar.block.BlockStorage
+ import io.github.pylonmc.rebar.block.interfaces.FluidRebarBlock
+ import io.github.pylonmc.rebar.config.RebarConfig
+@@ -11,12 +12,14 @@ import io.github.pylonmc.rebar.event.RebarFluidPointDisconnectEvent
+ import io.github.pylonmc.rebar.fluid.FluidManager.unload
+ import io.github.pylonmc.rebar.util.FLUID_EPSILON
+ import io.github.pylonmc.rebar.util.delayTicks
++import io.github.pylonmc.rebar.util.position.BlockPosition
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import java.util.IdentityHashMap
+ import java.util.UUID
+ import java.util.function.Predicate
+ import kotlin.math.min
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Fluid networks are organised into 'segments' which is just a set of connected points. Each
+@@ -45,6 +48,7 @@ import kotlin.math.min
+ internal object FluidManager {
+ 
+     private class Segment(
++        val anchor: BlockPosition,
+         val points: MutableList<VirtualFluidPoint> = mutableListOf(),
+         var fluidPerSecond: Double = Double.MAX_VALUE,
+         var predicate: Predicate<RebarFluid>? = null,
+@@ -53,25 +57,26 @@ internal object FluidManager {
+     /**
+      * A point is just a connection in a fluid network, like a machine's output or the end of a pipe
+      */
+-    private val points: MutableMap<UUID, VirtualFluidPoint> = mutableMapOf()
++    private val points: MutableMap<UUID, VirtualFluidPoint> = ConcurrentHashMap()
+ 
+     /**
+      * A segment is a collection of connection points
+      */
+-    private val segments: MutableMap<UUID, Segment> = mutableMapOf()
++    private val segments: MutableMap<UUID, Segment> = ConcurrentHashMap()
+ 
+     /**
+      * Each segment has a corresponding ticker
+      */
+-    private val tickers: MutableMap<UUID, Job> = mutableMapOf()
++    private val tickers: MutableMap<UUID, Job> = ConcurrentHashMap()
+ 
+     /**
+      * Adds the point to its stored segment, creating the segment and starting a ticker for it if it does not exist
+      */
+     private fun addToSegment(point: VirtualFluidPoint) {
+         if (point.segment !in segments) {
+-            segments[point.segment] = Segment()
+-            startTicker(point.segment)
++            val segment = Segment(point.position)
++            segments[point.segment] = segment
++            startTicker(point.segment, segment.anchor)
+         }
+         segments[point.segment]!!.points.add(point)
+     }
+@@ -237,11 +242,12 @@ internal object FluidManager {
+             // points no longer (even indirectly) connected
+             val newSegment = UUID.randomUUID()
+             segments[newSegment] = Segment(
++                point1.position,
+                 mutableListOf(),
+                 segments[point1.segment]!!.fluidPerSecond,
+                 segments[point1.segment]!!.predicate
+             )
+-            startTicker(newSegment)
++            startTicker(newSegment, point1.position)
+             for (point in connectedToPoint1) {
+                 removeFromSegment(point)
+             }
+@@ -424,10 +430,10 @@ internal object FluidManager {
+         }
+     }
+ 
+-    private fun startTicker(segment: UUID) {
++    private fun startTicker(segment: UUID, anchor: BlockPosition) {
+         check(segment !in tickers) { "Ticker already active" }
+ 
+-        tickers[segment] = Rebar.scope.launch {
++        tickers[segment] = Rebar.scope.launch(RegionDispatcher(anchor.block.location)) {
+             while (true) {
+                 delayTicks(RebarConfig.FLUID_TICK_INTERVAL.toLong())
+                 tick(segment)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementService.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementService.kt
+index f04b63735..e6ce803ac 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementService.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementService.kt
+@@ -1,6 +1,6 @@
+ package io.github.pylonmc.rebar.fluid.placement
+ 
+-import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.BlockStorage
+ import io.github.pylonmc.rebar.content.fluid.*
+ import io.github.pylonmc.rebar.entity.EntityStorage
+@@ -9,7 +9,6 @@ import io.github.pylonmc.rebar.fluid.placement.FluidPipePlacementTask.Companion.
+ import io.github.pylonmc.rebar.item.RebarItem
+ import io.github.pylonmc.rebar.util.blocksOnPath
+ import io.github.pylonmc.rebar.util.position.ChunkPosition
+-import org.bukkit.Bukkit
+ import org.bukkit.GameMode
+ import org.bukkit.entity.Player
+ import org.bukkit.event.EventHandler
+@@ -20,12 +19,13 @@ import org.bukkit.event.player.PlayerSwapHandItemsEvent
+ import org.bukkit.event.world.ChunkUnloadEvent
+ import org.bukkit.inventory.EquipmentSlot
+ import java.util.*
++import java.util.concurrent.ConcurrentHashMap
+ 
+ internal object FluidPipePlacementService : Listener {
+     /**
+      * Maps player doing the connection to the origin of the connection
+      */
+-    private val connectionsInProgress = mutableMapOf<Player, FluidPipePlacementTask>()
++    private val connectionsInProgress = ConcurrentHashMap<Player, FluidPipePlacementTask>()
+ 
+     /**
+      * ANNOYING HACK ALERT: Imagine placing a pipe on a block, creating a new intersection. You look
+@@ -34,7 +34,7 @@ internal object FluidPipePlacementService : Listener {
+      * causes the player to start placing another pipe. This set exists to prevent that from happening
+      * by forcing a 1-tick delay between one pipe placement ending and the next one starting.
+      */
+-    private val playersWhoFinishedConnectionInLastTick = mutableSetOf<Player>()
++    private val playersWhoFinishedConnectionInLastTick = ConcurrentHashMap.newKeySet<Player>()
+ 
+     fun startConnection(player: Player, startPoint: FluidPipePlacementPoint) {
+         check(!connectionsInProgress.containsKey(player))
+@@ -54,9 +54,9 @@ internal object FluidPipePlacementService : Listener {
+         val result = connectionsInProgress[player]!!.finish() ?: return null
+         connectionsInProgress.remove(player)
+         playersWhoFinishedConnectionInLastTick.add(player)
+-        Bukkit.getScheduler().runTaskLater(Rebar, Runnable {
++        Folia.runAtLater(player, Runnable {
+             playersWhoFinishedConnectionInLastTick.remove(player)
+-        }, 1)
++        }, 1L)
+ 
+         // give player pipes
+         if (player.gameMode != GameMode.CREATIVE) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementTask.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementTask.kt
+index 7f5142859..c8b61e7e8 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementTask.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/fluid/placement/FluidPipePlacementTask.kt
+@@ -1,6 +1,6 @@
+ package io.github.pylonmc.rebar.fluid.placement
+ 
+-import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.BlockStorage
+ import io.github.pylonmc.rebar.block.RebarBlock.Companion.isVanillaBlock
+ import io.github.pylonmc.rebar.config.RebarConfig
+@@ -13,7 +13,6 @@ import io.github.pylonmc.rebar.item.RebarItem
+ import io.github.pylonmc.rebar.util.*
+ import io.github.pylonmc.rebar.util.position.BlockPosition
+ import net.kyori.adventure.text.Component
+-import org.bukkit.Bukkit
+ import org.bukkit.GameMode
+ import org.bukkit.Material
+ import org.bukkit.entity.Player
+@@ -42,10 +41,10 @@ internal class FluidPipePlacementTask(
+     var isValid = false
+         private set
+ 
+-    val task = Bukkit.getScheduler().runTaskTimer(
+-        Rebar,
++    val task = Folia.scheduler.runAtEntityTimer(
++        player,
+         Runnable { tick() },
+-        0,
++        0L,
+         RebarConfig.PIPE_PLACEMENT_TASK_INTERVAL_TICKS
+     )
+ 
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
+index c5111cc53..f167044f0 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
+@@ -19,6 +19,7 @@ import org.bukkit.event.EventHandler
+ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A cargo 'route' matches a cargo output to its corresponding cargo input (if any).
+@@ -36,20 +37,20 @@ object CargoRoutes : Listener {
+ 
+     data class CargoRouteEndpoint(val block: CargoRebarBlock, val face: BlockFace)
+ 
+-    private val routeCache: MutableMap<CargoRouteEndpoint, CargoRouteEndpoint?> = mutableMapOf()
++    private val routeCache: MutableMap<CargoRouteEndpoint, CargoRouteEndpoint?> = ConcurrentHashMap()
+ 
+     /**
+      * A map of blocks to each route (identified by source endpoint) which contain
+      * the given block, or any cargo ducts or logistic blocks adjacent to the given
+      * block.
+      */
+-    private val blockRoutesCache: MutableMap<BlockPosition, MutableList<CargoRouteEndpoint>> = mutableMapOf()
++    private val blockRoutesCache: MutableMap<BlockPosition, MutableList<CargoRouteEndpoint>> = ConcurrentHashMap()
+ 
+     /**
+      * Basically the inverse of [blockRoutesCache]; a map of routes to all the blocks
+      * that are either on the route or adjacent to it.
+      */
+-    private val routeBlocksCache: MutableMap<CargoRouteEndpoint, List<BlockPosition>> = mutableMapOf()
++    private val routeBlocksCache: MutableMap<CargoRouteEndpoint, List<BlockPosition>> = ConcurrentHashMap()
+ 
+     fun getCargoTarget(source: CargoRouteEndpoint): CargoRouteEndpoint? {
+         // Using getOrPut here does not work because supplying null to getOrPut WILL NOT ACTUALLY ADD
+@@ -168,4 +169,4 @@ object CargoRoutes : Listener {
+         invalidateRouteCachesForBlock(event.block1.block)
+         invalidateRouteCachesForBlock(event.block2.block)
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/ConfettiParticle.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/ConfettiParticle.kt
+index e2fbaf2bf..c2660bca4 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/ConfettiParticle.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/ConfettiParticle.kt
+@@ -1,7 +1,7 @@
+ package io.github.pylonmc.rebar.util
+ 
+ import io.github.pylonmc.rebar.Rebar
+-import io.github.pylonmc.rebar.async.BukkitMainThreadDispatcher
++import io.github.pylonmc.rebar.async.RegionDispatcher
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import org.bukkit.Location
+@@ -63,7 +63,7 @@ class ConfettiParticle {
+         )
+ 
+         this.block = location.block
+-        this.job = startTickLoop()
++        this.job = startTickLoop(location)
+     }
+ 
+     constructor(location: Location, speed: Double, lifetime: Int, material: Material) : this(
+@@ -74,8 +74,8 @@ class ConfettiParticle {
+         ).normalize().multiply(speed), lifetime, material
+     )
+ 
+-    private fun startTickLoop() : Job {
+-        return Rebar.scope.launch(Rebar.mainThreadDispatcher) {
++    private fun startTickLoop(location: Location) : Job {
++        return Rebar.scope.launch(RegionDispatcher(location)) {
+             while (true) {
+                 try {
+                     if (age++ > lifetime || display.isDead) {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt
+index bf145aa92..03c717fa8 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt
+@@ -25,6 +25,7 @@ open class Octree<N>(
+         entryStrategy
+     )
+ 
++    @Synchronized
+     open fun insert(entry: N) : Boolean {
+         val entryBounds = entryStrategy(entry)
+         if (!bounds.overlaps(entryBounds)) {
+@@ -49,6 +50,7 @@ open class Octree<N>(
+         return insert(entry)
+     }
+ 
++    @Synchronized
+     open fun remove(entry: N): Boolean {
+         val entryBounds = entryStrategy(entry)
+         if (!bounds.overlaps(entryBounds)) {
+@@ -73,6 +75,7 @@ open class Octree<N>(
+         return false
+     }
+ 
++    @Synchronized
+     open fun resize(newBounds: BoundingBox) {
+         if (bounds == newBounds) return
+ 
+@@ -85,6 +88,7 @@ open class Octree<N>(
+         }
+     }
+ 
++    @Synchronized
+     open fun clear() {
+         entries.clear()
+         outOfBoundsEntries.clear()
+@@ -125,6 +129,7 @@ open class Octree<N>(
+         entries.clear()
+     }
+ 
++    @Synchronized
+     fun query(range: BoundingBox): MutableSet<N> {
+         val result = mutableSetOf<N>()
+         if (!bounds.overlaps(range)) return result
+@@ -144,10 +149,12 @@ open class Octree<N>(
+         return result
+     }
+ 
++    @Synchronized
+     fun maxDepth(): Int {
+         return children?.maxOfOrNull { it.maxDepth() } ?: depth
+     }
+ 
++    @Synchronized
+     fun allEntries(): MutableList<N> {
+         val result = mutableListOf<N>()
+         result.addAll(entries)
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/waila/Waila.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/waila/Waila.kt
+index 3be6bb34c..aceb700bb 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/waila/Waila.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/waila/Waila.kt
+@@ -1,6 +1,8 @@
+ package io.github.pylonmc.rebar.waila
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.EntityDispatcher
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.block.BlockStorage
+ import io.github.pylonmc.rebar.block.RebarBlock
+ import io.github.pylonmc.rebar.config.RebarConfig
+@@ -41,6 +43,7 @@ import org.bukkit.event.player.PlayerQuitEvent
+ import java.util.UUID
+ import kotlin.math.max
+ import kotlin.math.pow
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * Handles WAILAs (the text that displays a block's name when looking
+@@ -225,7 +228,13 @@ class Waila private constructor(
+             }
+         } else if (targetBlock != null) {
+             try {
+-                val block = targetBlock!!.block
++                val target = targetBlock!!
++                val targetWorld = target.world
++                if (targetWorld != null && !Folia.isOwnedByCurrentRegion(targetWorld, target.chunkX, target.chunkZ)) {
++                    hide()
++                    return
++                }
++                val block = target.block
+ 
+                 if (block.isEmpty) {
+                     targetBlock = null
+@@ -276,10 +285,10 @@ class Waila private constructor(
+     companion object : Listener {
+ 
+         private val wailaKey = rebarKey("waila")
+-        private val wailas = mutableMapOf<UUID, Waila>()
++        private val wailas = ConcurrentHashMap<UUID, Waila>()
+ 
+-        private val blockOverrides = mutableMapOf<BlockPosition, WailaSupplier>()
+-        private val entityOverrides = mutableMapOf<UUID, WailaSupplier>()
++        private val blockOverrides = ConcurrentHashMap<BlockPosition, WailaSupplier>()
++        private val entityOverrides = ConcurrentHashMap<UUID, WailaSupplier>()
+ 
+         @JvmStatic
+         fun getWaila(player: Player): Waila? {
+@@ -295,7 +304,7 @@ class Waila private constructor(
+                 return
+             }
+ 
+-            val updateContentsJob = Rebar.scope.launch {
++            val updateContentsJob = Rebar.scope.launch(EntityDispatcher(player)) {
+                 delayTicks(1)
+                 val waila = wailas[player.uniqueId]!!
+                 while (true) {
+@@ -304,7 +313,7 @@ class Waila private constructor(
+                 }
+             }
+ 
+-            val updateTargetJob = Rebar.scope.launch {
++            val updateTargetJob = Rebar.scope.launch(EntityDispatcher(player)) {
+                 delayTicks(1)
+                 val waila = wailas[player.uniqueId]!!
+                 while (true) {
+-- 
+2.47.3
+

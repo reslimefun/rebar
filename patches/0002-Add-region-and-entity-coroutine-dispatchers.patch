@@ -1,0 +1,346 @@
+From fe4cee05f50c28c9917abce4d84d905f7a50e78e Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:46:14 +0700
+Subject: [PATCH 2/15] Add region and entity coroutine dispatchers
+
+---
+ .../rebar/async/BukkitMainThreadDispatcher.kt | 55 +++++---------
+ .../github/pylonmc/rebar/async/ChunkScope.kt  |  8 +-
+ .../pylonmc/rebar/async/EntityDispatcher.kt   | 35 +++++++++
+ .../io/github/pylonmc/rebar/async/Folia.kt    | 75 +++++++++++++++++++
+ .../github/pylonmc/rebar/async/PlayerScope.kt |  8 +-
+ .../pylonmc/rebar/async/RegionDispatcher.kt   | 37 +++++++++
+ 6 files changed, 172 insertions(+), 46 deletions(-)
+ create mode 100644 rebar/src/main/kotlin/io/github/pylonmc/rebar/async/EntityDispatcher.kt
+ create mode 100644 rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
+ create mode 100644 rebar/src/main/kotlin/io/github/pylonmc/rebar/async/RegionDispatcher.kt
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/BukkitMainThreadDispatcher.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/BukkitMainThreadDispatcher.kt
+index 4a55a9a0d..50eb12036 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/BukkitMainThreadDispatcher.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/BukkitMainThreadDispatcher.kt
+@@ -1,62 +1,41 @@
+ package io.github.pylonmc.rebar.async
+ 
+-import kotlinx.coroutines.*
++import kotlinx.coroutines.CancellableContinuation
++import kotlinx.coroutines.InternalCoroutinesApi
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Delay
++import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import org.bukkit.plugin.Plugin
+ import java.lang.Runnable
+-import java.util.PriorityQueue
+ import kotlin.coroutines.CoroutineContext
+ 
+ /**
+- * A [CoroutineDispatcher] that runs on the Bukkit main thread. As it is tied to the server's tick loop (internally converting all "milliseconds" to "ticks"),
+- * execution speed is determined by the server's tick rate. This means that if the server's TPS is 10, and a coroutine delays for 1000 milliseconds, it will
+- * actually delay for at least 2000 milliseconds, as the server is running at half speed.
+- *
+- * @param plugin The plugin instance to use for scheduling tasks. If the plugin is disabled, the dispatcher will not execute any tasks.
+- * @param tickRate The tick rate to use for scheduling tasks. This determines how often the dispatcher checks for tasks to execute. Measured in ticks.
++ * A [CoroutineDispatcher] that runs tasks on the server's global tick thread. On Paper this is the
++ * main thread; on Folia it is the global region thread. Tasks that touch blocks, chunks, or
++ * entities must use [RegionDispatcher] or [EntityDispatcher] instead.
+  */
+ @OptIn(InternalCoroutinesApi::class)
+-class BukkitMainThreadDispatcher(private val plugin: Plugin, private val tickRate: Long) : CoroutineDispatcher(), Runnable, Delay {
+-
+-    private val taskQueue = PriorityQueue<Task>()
+-
+-    private var tick = 0L
+-
+-    init {
+-        plugin.server.scheduler.runTaskTimer(plugin, this, 0L, tickRate)
+-    }
+-
+-    override fun run() {
+-        if (!plugin.isEnabled) return
+-        tick += tickRate
+-        while (taskQueue.isNotEmpty() && taskQueue.peek().executeAt <= tick) {
+-            val task = taskQueue.poll()
+-            task.runnable.run()
+-        }
+-    }
++class BukkitMainThreadDispatcher(
++    private val plugin: Plugin,
++    @Suppress("UNUSED_PARAMETER") tickRate: Long,
++) : CoroutineDispatcher(), Delay {
+ 
+     override fun isDispatchNeeded(context: CoroutineContext): Boolean {
+-        return !plugin.server.isPrimaryThread
++        return !Folia.isGlobalTickThread()
+     }
+ 
+     override fun dispatch(context: CoroutineContext, block: Runnable) {
+         if (!plugin.isEnabled) return
+-        taskQueue.add(Task(tick, block))
++        Folia.runGlobal(block)
+     }
+ 
+     @OptIn(ExperimentalCoroutinesApi::class)
+     override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
+         if (!plugin.isEnabled) return
+-        val ticks = timeMillis / 50
+-        taskQueue.add(Task(tick + ticks) {
++        Folia.runGlobalLater(Runnable {
+             if (continuation.isActive) {
+                 with(continuation) { resumeUndispatched(Unit) }
+             }
+-        })
+-    }
+-
+-    private data class Task(val executeAt: Long, val runnable: Runnable) : Comparable<Task> {
+-        override fun compareTo(other: Task): Int {
+-            return executeAt.compareTo(other.executeAt)
+-        }
++        }, (timeMillis / 50).coerceAtLeast(1))
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/ChunkScope.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/ChunkScope.kt
+index f04075f8e..068724182 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/ChunkScope.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/ChunkScope.kt
+@@ -1,6 +1,5 @@
+ package io.github.pylonmc.rebar.async
+ 
+-import com.google.common.collect.HashMultimap
+ import io.github.pylonmc.rebar.util.position.ChunkPosition
+ import io.github.pylonmc.rebar.util.position.position
+ import kotlinx.coroutines.CoroutineScope
+@@ -11,6 +10,7 @@ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
+ import org.bukkit.event.world.ChunkUnloadEvent
+ import kotlin.coroutines.CoroutineContext
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A [CoroutineScope] that is canceled when the chunk is unloaded.
+@@ -19,15 +19,15 @@ class ChunkScope(override val coroutineContext: CoroutineContext, chunk: ChunkPo
+ 
+     init {
+         check(chunk.isLoaded) { "Cannot create a ChunkScope for an unloaded chunk" }
+-        chunkScopes.put(chunk, this)
++        chunkScopes.computeIfAbsent(chunk) { ConcurrentHashMap.newKeySet() }.add(this)
+     }
+ 
+     companion object : Listener {
+-        private val chunkScopes = HashMultimap.create<ChunkPosition, ChunkScope>()
++        private val chunkScopes = ConcurrentHashMap<ChunkPosition, MutableSet<ChunkScope>>()
+ 
+         @EventHandler(priority = EventPriority.MONITOR)
+         private fun onChunkUnload(event: ChunkUnloadEvent) {
+-            chunkScopes.removeAll(event.chunk.position).forEach {
++            chunkScopes.remove(event.chunk.position)?.forEach {
+                 if (it.coroutineContext[Job] != null) {
+                     it.cancel()
+                 }
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/EntityDispatcher.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/EntityDispatcher.kt
+new file mode 100644
+index 000000000..77d45b37f
+--- /dev/null
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/EntityDispatcher.kt
+@@ -0,0 +1,35 @@
++package io.github.pylonmc.rebar.async
++
++import kotlinx.coroutines.CancellableContinuation
++import kotlinx.coroutines.InternalCoroutinesApi
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Delay
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import org.bukkit.entity.Entity
++import kotlin.coroutines.CoroutineContext
++
++/**
++ * A [CoroutineDispatcher] that runs tasks on the region that owns [entity].
++ */
++@OptIn(InternalCoroutinesApi::class)
++class EntityDispatcher(private val entity: Entity) : CoroutineDispatcher(), Delay {
++
++    override fun isDispatchNeeded(context: CoroutineContext): Boolean {
++        return !Folia.isOwnedByCurrentRegion(entity)
++    }
++
++    override fun dispatch(context: CoroutineContext, block: Runnable) {
++        Folia.runAt(entity, block)
++    }
++
++    @OptIn(ExperimentalCoroutinesApi::class)
++    override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
++        Folia.runAtLater(entity, Runnable {
++            if (continuation.isActive) {
++                with(continuation) { resumeUndispatched(Unit) }
++            }
++        }, (timeMillis / 50).coerceAtLeast(1))
++    }
++
++    override fun toString(): String = "EntityDispatcher(${entity.uniqueId})"
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
+new file mode 100644
+index 000000000..a68571348
+--- /dev/null
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/Folia.kt
+@@ -0,0 +1,75 @@
++package io.github.pylonmc.rebar.async
++
++import com.tcoded.folialib.FoliaLib
++import com.tcoded.folialib.impl.PlatformScheduler
++import io.github.pylonmc.rebar.Rebar
++import org.bukkit.Location
++import org.bukkit.block.Block
++import org.bukkit.entity.Entity
++
++/**
++ * Central access point for Folia-aware scheduling.
++ */
++object Folia {
++
++    private val lib: FoliaLib by lazy { FoliaLib(Rebar) }
++
++    val scheduler: PlatformScheduler
++        get() = lib.scheduler
++
++    val isFolia: Boolean
++        get() = lib.isFolia
++
++    fun isGlobalTickThread(): Boolean = scheduler.isGlobalTickThread()
++
++    fun isOwnedByCurrentRegion(location: Location): Boolean = scheduler.isOwnedByCurrentRegion(location)
++
++    fun isOwnedByCurrentRegion(block: Block): Boolean = scheduler.isOwnedByCurrentRegion(block)
++
++    fun isOwnedByCurrentRegion(entity: Entity): Boolean = scheduler.isOwnedByCurrentRegion(entity)
++
++    fun isOwnedByCurrentRegion(world: org.bukkit.World, chunkX: Int, chunkZ: Int): Boolean =
++        scheduler.isOwnedByCurrentRegion(world, chunkX, chunkZ)
++
++    fun runGlobal(task: Runnable) {
++        try {
++            scheduler.runNextTick { task.run() }
++        } catch (_: IllegalStateException) {
++        }
++    }
++
++    fun runGlobalLater(task: Runnable, delayTicks: Long) {
++        try {
++            scheduler.runLater(task, delayTicks.coerceAtLeast(1))
++        } catch (_: IllegalStateException) {
++        }
++    }
++
++    fun runAt(location: Location, task: Runnable) {
++        try {
++            scheduler.runAtLocation(location) { task.run() }
++        } catch (_: IllegalStateException) {
++        }
++    }
++
++    fun runAtLater(location: Location, task: Runnable, delayTicks: Long) {
++        try {
++            scheduler.runAtLocationLater(location, task, delayTicks.coerceAtLeast(1))
++        } catch (_: IllegalStateException) {
++        }
++    }
++
++    fun runAt(entity: Entity, task: Runnable) {
++        try {
++            scheduler.runAtEntity(entity) { task.run() }
++        } catch (_: IllegalStateException) {
++        }
++    }
++
++    fun runAtLater(entity: Entity, task: Runnable, delayTicks: Long) {
++        try {
++            scheduler.runAtEntityLater(entity, task, delayTicks.coerceAtLeast(1))
++        } catch (_: IllegalStateException) {
++        }
++    }
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/PlayerScope.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/PlayerScope.kt
+index 56ed3868b..81ec75a08 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/PlayerScope.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/PlayerScope.kt
+@@ -1,6 +1,5 @@
+ package io.github.pylonmc.rebar.async
+ 
+-import com.google.common.collect.HashMultimap
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.cancel
+@@ -14,6 +13,7 @@ import org.bukkit.event.Listener
+ import org.bukkit.event.player.PlayerQuitEvent
+ import java.util.UUID
+ import kotlin.coroutines.CoroutineContext
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+  * A [CoroutineScope] that is canceled when the player logs out.
+@@ -24,15 +24,15 @@ class PlayerScope(override val coroutineContext: CoroutineContext, playerId: UUI
+ 
+     init {
+         check(Bukkit.getPlayer(playerId)?.isOnline == true) { "Cannot create a PlayerScope for an offline player" }
+-        playerScopes.put(playerId, this)
++        playerScopes.computeIfAbsent(playerId) { ConcurrentHashMap.newKeySet() }.add(this)
+     }
+ 
+     companion object : Listener {
+-        private val playerScopes = HashMultimap.create<UUID, PlayerScope>()
++        private val playerScopes = ConcurrentHashMap<UUID, MutableSet<PlayerScope>>()
+ 
+         @EventHandler(priority = EventPriority.MONITOR)
+         private fun onPlayerQuit(event: PlayerQuitEvent) {
+-            playerScopes.removeAll(event.player.uniqueId).forEach {
++            playerScopes.remove(event.player.uniqueId)?.forEach {
+                 if (it.coroutineContext[Job] != null) {
+                     it.cancel()
+                 }
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/RegionDispatcher.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/RegionDispatcher.kt
+new file mode 100644
+index 000000000..c4290a0ef
+--- /dev/null
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/async/RegionDispatcher.kt
+@@ -0,0 +1,37 @@
++package io.github.pylonmc.rebar.async
++
++import org.bukkit.Location
++import kotlinx.coroutines.CancellableContinuation
++import kotlinx.coroutines.InternalCoroutinesApi
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Delay
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlin.coroutines.CoroutineContext
++
++/**
++ * A [CoroutineDispatcher] that runs tasks on the region that owns [location].
++ */
++@OptIn(InternalCoroutinesApi::class)
++class RegionDispatcher(location: Location) : CoroutineDispatcher(), Delay {
++
++    private val location: Location = location.clone()
++
++    override fun isDispatchNeeded(context: CoroutineContext): Boolean {
++        return !Folia.isOwnedByCurrentRegion(location)
++    }
++
++    override fun dispatch(context: CoroutineContext, block: Runnable) {
++        Folia.runAt(location, block)
++    }
++
++    @OptIn(ExperimentalCoroutinesApi::class)
++    override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
++        Folia.runAtLater(location, Runnable {
++            if (continuation.isActive) {
++                with(continuation) { resumeUndispatched(Unit) }
++            }
++        }, (timeMillis / 50).coerceAtLeast(1))
++    }
++
++    override fun toString(): String = "RegionDispatcher($location)"
++}
+-- 
+2.47.3
+

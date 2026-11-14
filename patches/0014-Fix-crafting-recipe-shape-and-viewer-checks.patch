@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 22:18:00 +0700
+Subject: [PATCH 14/15] Fix crafting recipe shape matching and viewer checks
+
+---
+ .../recipe/logic/RecipeListener.kt               | 18 ++++++++++++------
+ .../recipe/vanilla/Crafting.kt                   | 36 ++++++++++++++-------------
+ 2 files changed, 27 insertions(+), 27 deletions(-)
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Crafting.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Crafting.kt
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Crafting.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/vanilla/Crafting.kt
+@@ -214,33 +214,25 @@
+             }
+ 
+             var left = Integer.MAX_VALUE
+-            var right = 0
+-            var top = 0
+-            var bottom = 0
+-            
++            var right = -1
++            var top = Integer.MAX_VALUE
++            var bottom = -1
++
+             for ((row, line) in pattern.withIndex()) {
+-                val lastIngredient = line.indexOfLast { it != ' ' }.let { if (it == -1) 0 else it }
+-                val firstIngredient = line.indexOfFirst { it != ' ' }.let { if (it == -1) line.length else it }
+-                left = min(left, firstIngredient)
+-                right = max(right, lastIngredient)
+-                if (lastIngredient < 0) {
+-                    if (top == row) top++
+-                    bottom++
+-                } else {
+-                    bottom = 0
++                for ((column, char) in line.withIndex()) {
++                    if (char == ' ') continue
++                    left = min(left, column)
++                    right = max(right, column)
++                    top = min(top, row)
++                    bottom = max(bottom, row)
+                 }
+             }
+ 
+-            if (pattern.size != bottom) {
+-                val rightEdge = right + 1
+-                val rows = pattern.size - bottom - top
+-                val result = mutableListOf<String>()
+-                for (line in 0 until rows) {
+-                    result.add(pattern[line + top].substring(left, rightEdge))
+-                }
+-                return result
++            if (right < left || bottom < top) {
++                return emptyList()
+             }
+-            return emptyList()
++
++            return (top..bottom).map { pattern[it].substring(left, right + 1) }
+         }
+ 
+         private fun prepareIngredients(key: Map<Char, ItemChoice>, pattern: List<String>): List<ItemChoice?> {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/logic/RecipeListener.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/logic/RecipeListener.kt
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/logic/RecipeListener.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/logic/RecipeListener.kt
+@@ -126,8 +126,12 @@
+ 
+         // Prevent crafting of unresearched items
+         val resultSchema = RebarItemSchema.fromStack(inventory.result)
+-        val anyViewerDoesNotHaveResearch = resultSchema != null && e.viewers.none {
+-            it is Player && it.canCraft(resultSchema, true)
++        val viewers = e.viewers
++        val anyViewerDoesNotHaveResearch = resultSchema != null && if (viewers.any { it is Player }) {
++            viewers.none { it is Player && it.canCraft(resultSchema, true) }
++        } else {
++            val viewer = e.view.player as? Player
++            viewer == null || !viewer.canCraft(resultSchema, true)
+         }
+         if (anyViewerDoesNotHaveResearch) {
+             inventory.result = null
+@@ -317,8 +321,12 @@
+ 
+         // Prevent crafting of unresearched items
+         val schemaResult = RebarItemSchema.fromStack(e.result)
+-        val anyViewerDoesNotHaveResearch = schemaResult != null && e.viewers.none {
+-            it is Player && it.canCraft(schemaResult, true)
++        val viewers = e.viewers
++        val anyViewerDoesNotHaveResearch = schemaResult != null && if (viewers.any { it is Player }) {
++            viewers.none { it is Player && it.canCraft(schemaResult, true) }
++        } else {
++            val viewer = e.view.player as? Player
++            viewer == null || !viewer.canCraft(schemaResult, true)
+         }
+         if (anyViewerDoesNotHaveResearch) {
+             e.result = null
+@@ -328,7 +336,7 @@
+     @Suppress("UnstableApiUsage")
+     @EventHandler(priority = EventPriority.LOWEST)
+     private fun onAnvilSlotChanged(e: PrepareAnvilEvent) {
+-        val player = e.viewers.first() as? Player ?: return
++        val player = (e.viewers.firstOrNull { it is Player } ?: e.view.player) as? Player ?: return
+         val inventory = e.inventory
+         val firstItem = inventory.firstItem
+         val secondItem = inventory.secondItem
+
+-- 
+2.47.3
