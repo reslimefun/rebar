@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:00:00 +0700
+Subject: [PATCH 17/17] Fix CargoRoutes ConcurrentHashMap null value NPE
+
+ConcurrentHashMap rejects null values, causing an NPE in getCargoTarget when an
+unconnected cargo output caches null. Wrap cached endpoints in Optional and
+use ConcurrentHashMap.newKeySet() for blockRoutesCache for thread safety.
+
+---
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
+index f167044f0..2909a9255 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/logistics/CargoRoutes.kt
+@@ -19,6 +19,7 @@ import org.bukkit.event.EventHandler
+ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
+ import org.jetbrains.annotations.ApiStatus
++import java.util.Optional
+ import java.util.concurrent.ConcurrentHashMap
+ 
+ /**
+@@ -37,14 +38,14 @@ object CargoRoutes : Listener {
+ 
+     data class CargoRouteEndpoint(val block: CargoRebarBlock, val face: BlockFace)
+ 
+-    private val routeCache: MutableMap<CargoRouteEndpoint, CargoRouteEndpoint?> = ConcurrentHashMap()
++    private val routeCache: MutableMap<CargoRouteEndpoint, Optional<CargoRouteEndpoint>> = ConcurrentHashMap()
+ 
+     /**
+      * A map of blocks to each route (identified by source endpoint) which contain
+      * the given block, or any cargo ducts or logistic blocks adjacent to the given
+      * block.
+      */
+-    private val blockRoutesCache: MutableMap<BlockPosition, MutableList<CargoRouteEndpoint>> = ConcurrentHashMap()
++    private val blockRoutesCache: MutableMap<BlockPosition, MutableSet<CargoRouteEndpoint>> = ConcurrentHashMap()
+ 
+     /**
+      * Basically the inverse of [blockRoutesCache]; a map of routes to all the blocks
+@@ -53,12 +54,7 @@ object CargoRoutes : Listener {
+     private val routeBlocksCache: MutableMap<CargoRouteEndpoint, List<BlockPosition>> = ConcurrentHashMap()
+ 
+     fun getCargoTarget(source: CargoRouteEndpoint): CargoRouteEndpoint? {
+-        // Using getOrPut here does not work because supplying null to getOrPut WILL NOT ACTUALLY ADD
+-        // NULL TO THE MAP
+-        if (!routeCache.containsKey(source)) {
+-            routeCache[source] = recalculateTarget(source)
+-        }
+-        return routeCache[source]
++        return routeCache.computeIfAbsent(source) { Optional.ofNullable(recalculateTarget(it)) }.orElse(null)
+     }
+ 
+     fun getCargoTarget(sourceBlock: CargoRebarBlock, sourceFace: BlockFace): CargoRouteEndpoint?
+@@ -113,7 +109,7 @@ object CargoRoutes : Listener {
+ 
+         routeBlocksCache.put(source, routeBlocks)
+         for (block in routeBlocks) {
+-            blockRoutesCache.getOrPut(block) { mutableListOf() }.add(source)
++            blockRoutesCache.computeIfAbsent(block) { ConcurrentHashMap.newKeySet() }.add(source)
+         }
+ 
+         return endpoint
+@@ -123,7 +119,7 @@ object CargoRoutes : Listener {
+         val blocks = routeBlocksCache.remove(source)
+         if (blocks != null) {
+             for (block in blocks) {
+-                blockRoutesCache[block]!!.remove(source)
++                blockRoutesCache[block]?.remove(source)
+             }
+         }
+         routeCache.remove(source)
+-- 
+2.43.0

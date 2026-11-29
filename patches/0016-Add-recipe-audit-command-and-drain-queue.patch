@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 19:12:00 +0700
+Subject: [PATCH 16/16] Add recipe audit command and defer registration
+
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+index fec60454b..96c45f7ca 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/Rebar.kt
+@@ -49,6 +49,7 @@ import io.github.pylonmc.rebar.util.mergeResource
+ import io.github.pylonmc.rebar.waila.Waila
+ import io.github.pylonmc.rebar.world.WorldStorage
+ import io.papermc.paper.ServerBuildInfo
++import io.papermc.paper.event.server.ServerResourcesReloadedEvent
+ import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.SupervisorJob
+@@ -64,6 +65,8 @@ import org.bukkit.entity.ItemDisplay
+ import org.bukkit.event.EventHandler
+ import org.bukkit.event.EventPriority
+ import org.bukkit.event.Listener
++import org.bukkit.event.player.AsyncPlayerPreLoginEvent
++import org.bukkit.event.player.PlayerJoinEvent
+ import org.bukkit.event.server.ServerLoadEvent
+ import org.bukkit.permissions.Permission
+ import org.bukkit.permissions.PermissionDefault
+@@ -72,6 +75,8 @@ import org.jetbrains.annotations.ApiStatus
+ import xyz.xenondevs.invui.InvUI
+ import xyz.xenondevs.invui.i18n.Languages
+ import java.util.*
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
+ import kotlin.io.path.*
+ 
+ /**
+@@ -359,6 +364,103 @@ object Rebar : JavaPlugin(), RebarAddon, Listener {
+         loadRecipes()
+         loadResearches()
+         loading = false
++
++        Folia.runGlobalLater(Runnable {
++            val passes = RecipeType.drainQueue()
++            val repaired = RecipeType.queueMissingRecipes()
++            if (repaired > 0) {
++                logger.warning("Requeued $repaired missing recipes after server load")
++                RecipeType.drainQueue()
++            }
++            var bukkitRecipes = 0
++            val iterator = Bukkit.recipeIterator()
++            while (iterator.hasNext()) {
++                iterator.next()
++                bukkitRecipes++
++            }
++            logger.info("Processed recipe queue in $passes passes; Bukkit has $bukkitRecipes recipes")
++
++            for (player in Bukkit.getOnlinePlayers()) {
++                Folia.runAt(player) {
++                    Research.discoverAvailableRecipes(player)
++                }
++            }
++        }, 20)
++    }
++
++    /**
++     * Repairs missing recipes before the player's recipe book is loaded. Doing this on join is
++     * too late: vanilla logs "Tried to load unrecognized recipe" and removes those recipes from
++     * the player's saved recipe book.
++     */
++    @EventHandler(priority = EventPriority.LOWEST)
++    fun onAsyncPlayerPreLogin(@Suppress("UNUSED_PARAMETER") event: AsyncPlayerPreLoginEvent) {
++        if (loading) return
++
++        if (Folia.isGlobalTickThread()) {
++            repairMissingRecipesBeforeLogin()
++            return
++        }
++
++        val latch = CountDownLatch(1)
++        try {
++            Folia.scheduler.runNextTick {
++                try {
++                    repairMissingRecipesBeforeLogin()
++                } catch (throwable: Throwable) {
++                    logger.severe("Failed to repair recipes before player login: ${throwable.message}")
++                    throwable.printStackTrace()
++                } finally {
++                    latch.countDown()
++                }
++            }
++        } catch (throwable: Throwable) {
++            logger.warning("Could not schedule pre-login recipe repair: ${throwable.message}")
++            return
++        }
++
++        if (!latch.await(5, TimeUnit.SECONDS)) {
++            logger.warning("Timed out waiting for pre-login recipe repair")
++        }
++    }
++
++    private fun repairMissingRecipesBeforeLogin() {
++        val repaired = RecipeType.repairMissingRecipes()
++        if (repaired > 0) {
++            logger.info("Repaired $repaired missing recipes before player login")
++        } else if (RecipeType.hasQueuedRecipes()) {
++            RecipeType.drainQueue()
++        }
++    }
++
++    @EventHandler(priority = EventPriority.MONITOR)
++    fun onServerResourcesReloaded(@Suppress("UNUSED_PARAMETER") event: ServerResourcesReloadedEvent) {
++        if (loading) return
++        Folia.runGlobal {
++            val repaired = RecipeType.repairMissingRecipes()
++            if (repaired > 0) {
++                logger.info("Repaired $repaired missing recipes after resources reload")
++            }
++        }
++    }
++
++    @EventHandler(priority = EventPriority.MONITOR)
++    fun onPlayerJoin(event: PlayerJoinEvent) {
++        if (loading) return
++        Folia.runGlobal {
++            val passes = RecipeType.drainQueue()
++            val repaired = RecipeType.queueMissingRecipes()
++            if (repaired > 0) {
++                logger.warning("Requeued $repaired missing recipes on player join")
++                RecipeType.drainQueue()
++            }
++            if (passes > 0) {
++                logger.info("Processed recipe queue in $passes passes on player join")
++            }
++            Folia.runAt(event.player) {
++                Research.discoverAvailableRecipes(event.player)
++            }
++        }
+     }
+ 
+     private fun validateItems() {
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
+index a22d84277..f5a4a2ac4 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/command/RebarCommand.kt
+@@ -16,6 +16,7 @@ import io.github.pylonmc.rebar.block.interfaces.SimpleRebarMultiblock
+ import io.github.pylonmc.rebar.content.debug.DebugWaxedWeatheredCutCopperStairs
+ import io.github.pylonmc.rebar.content.guide.RebarGuide
+ import io.github.pylonmc.rebar.debug.FoliaDebug
++import io.github.pylonmc.rebar.debug.FoliaRecipeDebug
+ import io.github.pylonmc.rebar.entity.display.transform.Rotation
+ import io.github.pylonmc.rebar.gametest.GameTestConfig
+ import io.github.pylonmc.rebar.i18n.RebarArgument
+@@ -691,6 +692,22 @@ private val foliadebug = buildCommand("foliadebug") {
+     }
+ }
+ 
++private val foliarecipe = buildCommand("foliarecipe") {
++    permission("rebar.command.foliarecipe")
++    executes { sender ->
++        RebarMetrics.onCommandRun("/rb foliarecipe")
++        FoliaRecipeDebug.start(sender)
++    }
++    argument("players", ArgumentTypes.players()) {
++        permission("rebar.command.foliarecipe")
++        executes { sender ->
++            RebarMetrics.onCommandRun("/rb foliarecipe")
++            val target = getArgument<List<Player>>("players").firstOrNull()
++            FoliaRecipeDebug.start(sender, target)
++        }
++    }
++}
++
+ private val reloadlang = buildCommand("reloadlang") {
+     permission("rebar.command.reloadlang")
+     executes { sender ->
+@@ -725,6 +742,7 @@ internal val ROOT_COMMAND = buildCommand("rebar") {
+     then(versions)
+     then(reloadlang)
+     then(foliadebug)
++    then(foliarecipe)
+ }
+ 
+ @JvmSynthetic
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaRecipeDebug.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaRecipeDebug.kt
+new file mode 100644
+index 000000000..f7343cef9
+--- /dev/null
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/debug/FoliaRecipeDebug.kt
+@@ -0,0 +1,104 @@
++package io.github.pylonmc.rebar.debug
++
++import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
++import io.github.pylonmc.rebar.recipe.RecipeType
++import io.github.pylonmc.rebar.recipe.vanilla.BukkitRebarRecipe
++import io.github.pylonmc.rebar.registry.RebarRegistry
++import net.kyori.adventure.text.Component
++import org.bukkit.Bukkit
++import org.bukkit.Keyed
++import org.bukkit.NamespacedKey
++import org.bukkit.command.CommandSender
++import org.bukkit.entity.Player
++import org.bukkit.inventory.Recipe
++
++object FoliaRecipeDebug {
++
++    @JvmStatic
++    fun start(sender: CommandSender, target: Player? = sender as? Player) {
++        Folia.runGlobal {
++            val report = audit()
++
++            Rebar.logger.info(report.logLine)
++            sender.sendMessage(Component.text(report.logLine))
++
++            val player = target ?: return@runGlobal
++            Folia.runAt(player) {
++                var discovered = 0
++                for (key in report.pylonKeys) {
++                    if (Bukkit.getRecipe(key) == null) continue
++                    if (!player.hasDiscoveredRecipe(key)) {
++                        player.discoverRecipe(key)
++                    }
++                    if (player.hasDiscoveredRecipe(key)) {
++                        discovered++
++                    }
++                }
++                player.updateInventory()
++
++                val message = "RECIPE_AUDIT player=${player.name} discovered=$discovered/${report.pylonKeys.size}"
++                Rebar.logger.info(message)
++                player.sendMessage(Component.text(message))
++            }
++        }
++    }
++
++    private fun audit(): Report {
++        val before = collectRecipes()
++        val registryCount = RebarRegistry.RECIPE_TYPES.getValues().sumOf { it.recipes.size }
++        val queuedBefore = RecipeType.queuedRecipeCount()
++
++        val passes = RecipeType.drainQueue()
++        val missing = mutableListOf<Recipe>()
++
++        for (type in RebarRegistry.RECIPE_TYPES) {
++            for (recipe in type.recipes) {
++                if (recipe !is BukkitRebarRecipe) continue
++                val bukkitRecipe = recipe.bukkitRecipe
++                val recipeKey = (bukkitRecipe as? Keyed)?.key ?: continue
++                if (Bukkit.getRecipe(recipeKey) == null) {
++                    missing.add(bukkitRecipe)
++                }
++            }
++        }
++
++        if (missing.isNotEmpty()) {
++            try {
++                Bukkit.addRecipes(missing)
++            } catch (exception: Exception) {
++                Rebar.logger.severe("Failed to add ${missing.size} recipes during audit")
++                exception.printStackTrace()
++            }
++        }
++        val added = missing.size
++
++        val after = collectRecipes()
++        val pylonKeys = after
++            .filterIsInstance<Keyed>()
++            .map { it.key }
++            .filter { it.namespace == "pylon" && !RecipeType.isDummyRecipe(it) }
++            .distinct()
++
++        val logLine = "RECIPE_AUDIT bukkit_before=${before.size} bukkit_after=${after.size} " +
++            "registry=$registryCount queue_before=$queuedBefore queue_after=${RecipeType.queuedRecipeCount()} " +
++            "drain_passes=$passes added=$added pylon=${pylonKeys.size} " +
++            "grindstone=${Bukkit.getRecipe(NamespacedKey.fromString("pylon:grindstone")!!) != null}"
++
++        return Report(logLine, pylonKeys)
++    }
++
++    private fun collectRecipes(): List<Recipe> {
++        val recipes = mutableListOf<Recipe>()
++        val iterator = Bukkit.recipeIterator()
++        while (iterator.hasNext()) {
++            recipes.add(iterator.next())
++        }
++        return recipes
++    }
++
++    private data class Report(
++        val logLine: String,
++        val pylonKeys: List<NamespacedKey>,
++    )
++}
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
+index adefa7a19..1c91c9a58 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/item/research/Research.kt
+@@ -32,7 +32,10 @@ import org.bukkit.event.entity.EntityPickupItemEvent
+ import org.bukkit.event.inventory.InventoryCloseEvent
+ import org.bukkit.event.inventory.InventoryOpenEvent
+ import org.bukkit.event.player.PlayerJoinEvent
++import org.bukkit.event.player.PlayerQuitEvent
+ import org.bukkit.inventory.ItemStack
++import java.util.UUID
++import java.util.concurrent.ConcurrentHashMap
+ import kotlin.math.min
+ 
+ /**
+@@ -97,12 +100,13 @@ class Research(
+         if (this in getResearches(player)) return
+ 
+         addResearch(player, this)
+-        for (recipe in RecipeType.vanillaCraftingRecipes()) {
+-            val schema = RebarItemSchema.fromStack(recipe.result.item) ?: continue
+-            if (schema.key in unlocks) {
+-                player.discoverRecipe(recipe.key)
+-            }
+-        }
++        val recipeKeys = RecipeType.vanillaCraftingRecipes()
++            .asSequence()
++            .mapNotNull { recipe -> RebarItemSchema.fromStack(recipe.result.item)?.let { recipe to it } }
++            .filter { (_, schema) -> schema.key in unlocks }
++            .map { (recipe, _) -> recipe.key }
++            .toList()
++        discoverRecipes(player, recipeKeys)
+ 
+         if (sendMessage) {
+             player.sendMessage(
+@@ -343,12 +347,79 @@ class Research(
+             (event.player as Player).ejectUnknownItems()
+         }
+ 
++        private const val DISCOVERY_BATCH_SIZE = 8
++        private val pendingDiscoveries = ConcurrentHashMap<UUID, MutableSet<NamespacedKey>>()
++        private val discoveryScheduled = ConcurrentHashMap.newKeySet<UUID>()
++
++        private fun scheduleDiscoveries(player: Player) {
++            if (discoveryScheduled.add(player.uniqueId)) {
++                Folia.runAt(player) { processDiscoveries(player) }
++            }
++        }
++
++        private fun processDiscoveries(player: Player) {
++            val pending = pendingDiscoveries[player.uniqueId]
++            if (!player.isOnline || pending == null) {
++                pendingDiscoveries.remove(player.uniqueId)
++                discoveryScheduled.remove(player.uniqueId)
++                return
++            }
++
++            var processed = 0
++            val iterator = pending.iterator()
++            while (iterator.hasNext() && processed < DISCOVERY_BATCH_SIZE) {
++                val key = iterator.next()
++                iterator.remove()
++                if (!player.hasDiscoveredRecipe(key)) {
++                    try {
++                        player.discoverRecipe(key)
++                    } catch (exception: Exception) {
++                        Rebar.logger.warning("Failed to discover recipe $key for ${player.name}: ${exception.message}")
++                    }
++                }
++                processed++
++            }
++
++            if (pending.isEmpty()) {
++                discoveryScheduled.remove(player.uniqueId)
++                if (pending.isNotEmpty()) {
++                    scheduleDiscoveries(player)
++                }
++            } else {
++                Folia.runAt(player) { processDiscoveries(player) }
++            }
++        }
++
++        @JvmStatic
++        fun discoverRecipes(player: Player, keys: Collection<NamespacedKey>) {
++            if (keys.isEmpty() || !player.isOnline) return
++            pendingDiscoveries.computeIfAbsent(player.uniqueId) { ConcurrentHashMap.newKeySet() }.addAll(keys)
++            scheduleDiscoveries(player)
++        }
++
+         @EventHandler
+         private fun onJoin(e: PlayerJoinEvent) {
++            pendingDiscoveries.remove(e.player.uniqueId)
++            discoveryScheduled.remove(e.player.uniqueId)
++            discoverAvailableRecipes(e.player)
++        }
++
++        @EventHandler
++        private fun onQuit(e: PlayerQuitEvent) {
++            pendingDiscoveries.remove(e.player.uniqueId)
++            discoveryScheduled.remove(e.player.uniqueId)
++        }
++
++        /**
++         * Discovers every vanilla crafting recipe the player is allowed to use. This is also
++         * called after recipe registration is finalized, so recipes registered after the player
++         * joined (or after a research was granted) still become visible.
++         */
++        @JvmStatic
++        fun discoverAvailableRecipes(player: Player) {
+             if (!RebarConfig.ResearchConfig.ENABLED) return
+-            val player = e.player
+ 
+-            // discover only the recipes that have no research whenever an ingredient is added to the inventory
++            val keys = mutableListOf<NamespacedKey>()
+             for (recipeType in RebarRegistry.RECIPE_TYPES) {
+                 if (recipeType !is VanillaRecipeType<*, *>) continue
+                 for (recipe in recipeType) {
+@@ -356,10 +427,11 @@ class Research(
+                     val researches = recipe.results
+                         .filterIsInstance<FluidOrItem.Item>()
+                         .mapNotNull { RebarItemSchema.fromStack(it.item)?.research }
+-                    if (researches.isNotEmpty()) continue
+-                    player.discoverRecipe(recipe.key)
++                    if (researches.any { !player.hasResearch(it) }) continue
++                    keys.add(recipe.key)
+                 }
+             }
++            discoverRecipes(player, keys)
+         }
+ 
+ 
+diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+index 1efe48635..3ca42b1f9 100644
+--- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
++++ b/rebar/src/main/kotlin/io/github/pylonmc/rebar/recipe/RecipeType.kt
+@@ -52,13 +52,93 @@ open class RecipeType<T : RebarRecipe>(private val key: NamespacedKey) : Keyed,
+         private val recipeRegisterQueue = mutableSetOf<Recipe>()
+         private val recipeUnregisterQueue = mutableSetOf<NamespacedKey>()
+ 
++        @Volatile
++        private var recipeRegistrationReady = false
++
+         private val registerRecipeJob = Rebar.scope.launch {
+             while (true) {
+-                processRecipeQueue()
++                if (recipeRegistrationReady) {
++                    processRecipeQueue()
++                }
+                 delayTicks(1)
+             }
+         }
+ 
++        /**
++         * Allows the background queue processor to start registering recipes. Registration is
++         * held back until the server has finished loading, otherwise Bukkit can discard recipes
++         * when it finalizes/reloads its recipe manager.
++         */
++        @JvmStatic
++        fun markRecipeRegistrationReady() {
++            recipeRegistrationReady = true
++        }
++
++        @JvmStatic
++        fun queuedRecipeCount(): Int = recipeRegisterQueue.size + recipeUnregisterQueue.size
++
++        @JvmStatic
++        fun hasQueuedRecipes(): Boolean = recipeRegisterQueue.isNotEmpty() || recipeUnregisterQueue.isNotEmpty()
++
++        /**
++         * Re-queues registered Rebar recipes that Bukkit no longer knows about. Some server
++         * implementations drop recipes added before the recipe manager finishes loading, so
++         * this is used as a post-startup repair.
++         */
++        /**
++         * Re-queues and registers registered Rebar recipes that Bukkit no longer knows about.
++         * Must be called from the global tick thread.
++         */
++        @JvmStatic
++        fun repairMissingRecipes(): Int {
++            val repaired = queueMissingRecipes()
++            if (repaired > 0) {
++                drainQueue()
++            }
++            return repaired
++        }
++
++        /**
++         * Re-queues registered Rebar recipes that Bukkit no longer knows about. Some server
++         * implementations drop recipes added before the recipe manager finishes loading, so
++         * this is used as a post-startup repair.
++         */
++        @JvmStatic
++        fun queueMissingRecipes(): Int {
++            var queued = 0
++            for (type in RebarRegistry.RECIPE_TYPES) {
++                for (recipe in type.recipes) {
++                    if (recipe !is BukkitRebarRecipe) continue
++                    val bukkitRecipe = recipe.bukkitRecipe
++                    val key = (bukkitRecipe as? Keyed)?.key ?: continue
++                    if (Bukkit.getRecipe(key) == null) {
++                        queueRegisterRecipe(bukkitRecipe)
++                        queued++
++                    }
++                }
++            }
++            return queued
++        }
++
++        /**
++         * Processes queued registrations until the queue is empty or [maxPasses] is reached.
++         * Must be called from the global tick thread.
++         */
++        @JvmStatic
++        fun drainQueue(maxPasses: Int = 100): Int {
++            markRecipeRegistrationReady()
++            var passes = 0
++            var remaining = queuedRecipeCount()
++            while (remaining > 0 && passes < maxPasses) {
++                processRecipeQueue()
++                passes++
++                val newRemaining = queuedRecipeCount()
++                if (newRemaining >= remaining) break
++                remaining = newRemaining
++            }
++            return passes
++        }
++
+         /**
+          * Key: `minecraft:blasting`
+          * @see BlastingRebarRecipe

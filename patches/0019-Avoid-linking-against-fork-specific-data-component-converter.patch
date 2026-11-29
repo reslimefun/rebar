@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 29 Nov 2026 12:00:00 +0700
+Subject: [PATCH 19/21] Avoid linking against fork-specific data component converter
+
+Paper dev bundles expose the NMS->API converter on
+PaperDataComponentType via getConverter(), while newer Lophine
+builds replaced it with a DataComponentAdapter exposed through
+getAdapter(). Linking against either signature directly throws
+NoSuchMethodError at runtime on the other fork (seen as a
+recipe loading crash on Lophine 26.3-910+). Resolve whichever
+object is present reflectively and cache it per class.
+
+ nms/src/main/kotlin/io/github/pylonmc/rebar/nms/NmsAccessorImpl.kt | 48 +++++++++++++++++++++++-----
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/NmsAccessorImpl.kt b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/NmsAccessorImpl.kt
+index e13ee276e..cef8a1481 100644
+--- a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/NmsAccessorImpl.kt
++++ b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/NmsAccessorImpl.kt
+@@ -80,6 +80,7 @@ import org.bukkit.persistence.PersistentDataContainer
+ import java.lang.invoke.MethodHandle
+ import java.lang.invoke.MethodHandles
+ import java.lang.reflect.Field
++import java.lang.reflect.Method
+ import java.util.*
+ import java.util.concurrent.ConcurrentHashMap
+ import kotlin.coroutines.EmptyCoroutineContext
+@@ -98,6 +99,9 @@ import net.minecraft.world.item.ItemStack as NmsItemStack
+ @Suppress("unused")
+ object NmsAccessorImpl : NmsAccessor {
+ 
++    /** Cache of resolved `fromVanilla` methods per converter/adapter class. */
++    private val FROM_VANILLA_CACHE = ConcurrentHashMap<Class<*>, Method>()
++
+     // We use both the field and the handle because the handle will have significantly better performance
+     // getting the field value but cannot be used for setting so we still need the raw field.
+     // (even if we used a VarHandle, because the field is normally final, setting will not work)
+@@ -364,8 +368,7 @@ object NmsAccessorImpl : NmsAccessor {
+             return false
+         }
+ 
+-        val adaptedValue = type.converter.fromVanilla(nmsValue)
+-        return adaptedValue == value
++        return fromVanilla(type, nmsValue) == value
+     }
+ 
+     fun componentMatches(itemStack: NmsItemStack, type: PaperDataComponentType.NonValuedImpl<*, *>, hasValue: Boolean): Boolean {
+@@ -373,8 +376,47 @@ object NmsAccessorImpl : NmsAccessor {
+         return itemStack.has(nmsType) == hasValue
+     }
+ 
++    @Suppress("UNCHECKED_CAST")
+     fun <T: Any, NMS: Any> convertNmsValue(type: PaperDataComponentType<T, NMS>, nmsValue: Any): T {
+-        return type.converter.fromVanilla(nmsValue as NMS)
++        return fromVanilla(type, nmsValue as NMS) as T
++    }
++
++    /**
++     * Converts a raw NMS component value to its API representation.
++     *
++     * Forks differ in how the converter is exposed on
++     * [PaperDataComponentType]: upstream Paper (dev bundles) exposes
++     * [io.papermc.paper.util.converter.Converter] via `getConverter()`, while
++     * newer forks (Lophine 26.3-910+) replaced it with
++     * [io.papermc.paper.datacomponent.DataComponentAdapter] via
++     * `getAdapter()`. Both objects expose an `fromVanilla(NMS)` method, so we
++     * resolve whichever is present reflectively instead of linking against
++     * one fork-specific signature (which would throw NoSuchMethodError at
++     * runtime on the other fork).
++     */
++    private fun fromVanilla(type: PaperDataComponentType<*, *>, nmsValue: Any): Any? {
++        val holder: Any = try {
++            // Upstream Paper: getConverter(): io.papermc.paper.util.converter.Converter
++            type.javaClass.getMethod("getConverter").invoke(type)
++        } catch (_: NoSuchMethodException) {
++            // Lophine and other forks: getAdapter(): io.papermc.paper.datacomponent.DataComponentAdapter
++            type.javaClass.getMethod("getAdapter").invoke(type)
++        }
++        // Both Converter and DataComponentAdapter expose fromVanilla(NMS). The
++        // holder is often a package-private anonymous class, so the method must
++        // be made accessible before invoking.
++        val method = FROM_VANILLA_CACHE.computeIfAbsent(holder.javaClass, ::resolveFromVanilla)
++        return method.invoke(holder, nmsValue)
++    }
++
++    private fun resolveFromVanilla(holderClass: Class<*>): Method {
++        val method = holderClass.methods.firstOrNull { it.name == "fromVanilla" && it.parameterCount == 1 }
++            ?: throw IllegalStateException(
++                "Neither Converter nor DataComponentAdapter with a fromVanilla method found; " +
++                    "cannot convert component value"
++            )
++        method.isAccessible = true
++        return method
+     }
+ 
+     override fun overriddenComponents(itemStack: ItemStack, exact: Boolean): Map<DataComponentType, Any?> {

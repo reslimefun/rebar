@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:40:00 +0700
+Subject: [PATCH 18/18] Avoid async world reads in PlayerPacketHandler
+
+Netty IO threads must not call CraftBlock.getBlockState() or read block light
+levels via BlockTextureEntityImpl.tryUpdateState()/tryUpdateLighting() on Folia.
+Schedule those refreshes onto the owning region thread when off-region.
+
+---
+diff --git a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
+index 230cc21b2..7a43830af 100644
+--- a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
++++ b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/entity/BlockTextureEntityImpl.kt
+@@ -318,7 +318,7 @@ class BlockTextureEntityImpl : BlockTextureEntity, SyncedDataHolder {
+     }
+ 
+     @Synchronized
+-    private fun scheduleRefresh(state: Boolean = false, lighting: Boolean = false) {
++    internal fun scheduleRefresh(state: Boolean = false, lighting: Boolean = false) {
+         if (state) pendingStateRefresh = true
+         if (lighting) pendingLightingRefresh = true
+         if (refreshQueued) return
+diff --git a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/packet/PlayerPacketHandler.kt b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/packet/PlayerPacketHandler.kt
+index 4bd13dc20..0994bddd1 100644
+--- a/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/packet/PlayerPacketHandler.kt
++++ b/nms/src/main/kotlin/io/github/pylonmc/rebar/nms/packet/PlayerPacketHandler.kt
+@@ -3,6 +3,7 @@
+ package io.github.pylonmc.rebar.nms.packet
+ 
+ import io.github.pylonmc.rebar.Rebar
++import io.github.pylonmc.rebar.async.Folia
+ import io.github.pylonmc.rebar.culling.BlockCullingEngine
+ import io.github.pylonmc.rebar.i18n.PlayerTranslationHandler
+ import io.github.pylonmc.rebar.nms.entity.BlockTextureEntityImpl
+@@ -169,7 +170,12 @@ class PlayerPacketHandler(private val player: ServerPlayer, val handler: PlayerT
+                 cullingJob.lightDelegates[packedPos]?.let { delegates ->
+                     for (delegate in delegates) {
+                         if (!delegate.disableBlockTextureEntity && delegate.blockTextureEntity is BlockTextureEntityImpl) {
+-                            (delegate.blockTextureEntity as BlockTextureEntityImpl).tryUpdateLighting()
++                            val entity = delegate.blockTextureEntity as BlockTextureEntityImpl
++                            if (Folia.isOwnedByCurrentRegion(delegate.block)) {
++                                entity.tryUpdateLighting()
++                            } else {
++                                entity.scheduleRefresh(lighting = true)
++                            }
+                         }
+                     }
+                 }
+@@ -177,7 +183,10 @@ class PlayerPacketHandler(private val player: ServerPlayer, val handler: PlayerT
+                 return@let cullingJob.visible[packedPos]?.let { block ->
+                     if (!block.disableBlockTextureEntity && block.blockTextureEntity is BlockTextureEntityImpl) {
+                         val entity = block.blockTextureEntity as BlockTextureEntityImpl
+-                        return@let if (entity.tryUpdateState()) ClientboundBundlePacket(mutableListOf(entity.itemUpdatePacket, it)) else it
++                        if (Folia.isOwnedByCurrentRegion(block.block)) {
++                            return@let if (entity.tryUpdateState()) ClientboundBundlePacket(mutableListOf(entity.itemUpdatePacket, it)) else it
++                        }
++                        entity.scheduleRefresh(state = true)
+                     }
+                     return@let it
+                 } ?: it
+@@ -192,7 +201,12 @@ class PlayerPacketHandler(private val player: ServerPlayer, val handler: PlayerT
+                     cullingJob.lightDelegates[packedPos]?.let { delegates ->
+                         for (delegate in delegates) {
+                             if (!delegate.disableBlockTextureEntity && delegate.blockTextureEntity is BlockTextureEntityImpl) {
+-                                (delegate.blockTextureEntity as BlockTextureEntityImpl).tryUpdateLighting()
++                                val entity = delegate.blockTextureEntity as BlockTextureEntityImpl
++                                if (Folia.isOwnedByCurrentRegion(delegate.block)) {
++                                    entity.tryUpdateLighting()
++                                } else {
++                                    entity.scheduleRefresh(lighting = true)
++                                }
+                             }
+                         }
+                     }
+@@ -200,8 +214,12 @@ class PlayerPacketHandler(private val player: ServerPlayer, val handler: PlayerT
+                     cullingJob.visible[packedPos]?.let { block ->
+                         if (!block.disableBlockTextureEntity && block.blockTextureEntity is BlockTextureEntityImpl) {
+                             val entity = block.blockTextureEntity as BlockTextureEntityImpl
+-                            if (entity.tryUpdateState()) {
+-                                packets.add(entity.itemUpdatePacket)
++                            if (Folia.isOwnedByCurrentRegion(block.block)) {
++                                if (entity.tryUpdateState()) {
++                                    packets.add(entity.itemUpdatePacket)
++                                }
++                            } else {
++                                entity.scheduleRefresh(state = true)
+                             }
+                         }
+                     }
+-- 
+2.43.0

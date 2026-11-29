@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mytai20100 <142713298+Mytai20100@users.noreply.github.com>
+Date: Sat, 29 Nov 2026 12:00:00 +0700
+Subject: [PATCH 21/21] Use a free test server port and redeploy the addon jar
+
+haproxy occupies the default Minecraft port on the dev machine,
+so pin the test server to 25600. Also always re-copy the latest
+Slimefun addon jar into the run folder: the doFirst wipe deletes
+it and NO_DELETE_RUN is invisible to a reused Gradle daemon.
+
+ test/build.gradle.kts | 10 +++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/test/build.gradle.kts b/test/build.gradle.kts
+index 724c963b4..d4891384b 100644
+--- a/test/build.gradle.kts
++++ b/test/build.gradle.kts
+@@ -38,6 +38,8 @@ bukkit {
+ 
+ tasks.runServer {
+     dependsOn(project(":rebar").tasks.shadowJar)
++    // haproxy occupies the default ports on the dev machine, use a free port
++    args("--server-port=25600")
+     val runFolder = project.projectDir.resolve("run")
+     val testsFailedFile = runFolder.resolve("tests-failed")
+     doFirst {
+@@ -53,6 +55,14 @@ tasks.runServer {
+         val archive = project(":rebar").tasks.shadowJar.map { it.archiveFile }.get().get().asFile
+         archive.copyTo(pluginFolder.resolve(archive.name), overwrite = true)
+ 
++        // Deploy the Slimefun addon under test; the deletion above wipes it,
++        // and NO_DELETE_RUN is invisible to a reused Gradle daemon, so always
++        // re-copy the latest build when it exists.
++        val slimefunJar = File("/mnt/hdd/slimefun/build/libs/slimefun-1.0.0-SNAPSHOT.jar")
++        if (slimefunJar.isFile) {
++            slimefunJar.copyTo(pluginFolder.resolve(slimefunJar.name), overwrite = true)
++        }
++
+         runFolder.resolve("gametests").deleteRecursively()
+     }
+     maxHeapSize = "2G"
