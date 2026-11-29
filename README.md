@@ -3,6 +3,13 @@ Rebar is an upcoming Minecraft Java plugin that allows vanilla gameplay to be ex
 
 Rebar is the framework behind our Pylon plugin (https://github.com/pylonmc/pylon).
 
+> ## ⚠️ Disclaimer — unofficial, AI-assisted fork
+> This repository is **NOT** the official Rebar. It is a fun fork maintained with
+> **AI-assisted patches** (Folia port, performance fixes, extra APIs) and is not
+> affiliated with or endorsed by the Pylon team. It may be unstable. **Try it on a
+> test server for fun; if you run a server with a real player base, use the
+> official [Rebar](https://github.com/pylonmc/rebar) instead.**
+
 ## Find out more
 Join our Discord: https://discord.gg/4tMAnBAacW  
 Visit our website: https://pylonmc.github.io/
