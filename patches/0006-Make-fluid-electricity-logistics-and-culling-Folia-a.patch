@@ -599,6 +599,35 @@ index e2fbaf2bf..c2660bca4 100644
              while (true) {
                  try {
                      if (age++ > lifetime || display.isDead) {
+@@ -22,8 +22,14 @@ class ConfettiParticle {
+ class ConfettiParticle {
+     val display: BlockDisplay
+     var age = 0
+         private set
+     val lifetime: Int
+-    val job: Job
++
++    // Nullable because the tick loop can run inline while the constructor is
++    // still assigning this property (the region dispatcher does not dispatch
++    // when the calling thread already owns the region), so remove() may be
++    // reached before this is set.
++    var job: Job? = null
++        private set
+
+     val velocity: Vector
+@@ -135,9 +141,11 @@
+         }
+     }
+ 
+     fun remove() {
+-        this.job.cancel()
++        // The tick loop can call this before the constructor has finished
++        // assigning the job (see the note on the nullable job).
++        this.job?.cancel()
+         try {
+             this.display.remove()
+         } catch (_: Exception) {}
+     }
 diff --git a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt b/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt
 index bf145aa92..03c717fa8 100644
 --- a/rebar/src/main/kotlin/io/github/pylonmc/rebar/util/Octree.kt
