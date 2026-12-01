@@ -38,6 +38,8 @@ bukkit {
 
 tasks.runServer {
     dependsOn(project(":rebar").tasks.shadowJar)
+    // haproxy occupies the default ports on the dev machine, use a free port
+    args("--server-port=25600")
     val runFolder = project.projectDir.resolve("run")
     val testsFailedFile = runFolder.resolve("tests-failed")
     doFirst {
@@ -52,6 +54,14 @@ tasks.runServer {
         pluginFolder.mkdirs()
         val archive = project(":rebar").tasks.shadowJar.map { it.archiveFile }.get().get().asFile
         archive.copyTo(pluginFolder.resolve(archive.name), overwrite = true)
+
+        // Deploy the Slimefun addon under test; the deletion above wipes it,
+        // and NO_DELETE_RUN is invisible to a reused Gradle daemon, so always
+        // re-copy the latest build when it exists.
+        val slimefunJar = File("/mnt/hdd/slimefun/build/libs/slimefun-1.0.0-SNAPSHOT.jar")
+        if (slimefunJar.isFile) {
+            slimefunJar.copyTo(pluginFolder.resolve(slimefunJar.name), overwrite = true)
+        }
 
         runFolder.resolve("gametests").deleteRecursively()
     }
